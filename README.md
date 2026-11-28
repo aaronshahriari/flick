@@ -58,6 +58,11 @@ flick.setup {
   keys = { ["ctrl-n"] = "down", ... },  -- down up page_down page_up first last
                                         -- close toggle_preview clear reload noop
   footer = true,
+  -- Per-picker overrides; win over the globals and the picker module.
+  pickers = {
+    web  = { hotkey = "hyper+g", preview = false },
+    clip = { preview = { width = 0.5 }, window = { position = "center" } },
+  },  -- keys: hotkey, preview, window, theme, prompt, placeholder
 }
 flick.bind("hyper+g", "web")           -- global hotkey ("hyper" = cmd+ctrl+alt, "meh" = ctrl+alt+shift)
 ```

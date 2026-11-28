@@ -515,15 +515,32 @@ fn read_config(lua: &Lua) -> anyhow::Result<Config> {
         hotkeys.push((b.get::<String>(1)?, b.get::<String>(2)?));
     }
 
+    // Per-picker overrides from the main config:
+    //   flick.setup{ pickers = { web = { preview = false, window = {...} } } }
+    // These win over both the globals and whatever the picker module set.
+    let overrides: Option<Table> = setup.get("pickers")?;
+
     let mut pickers = vec![];
     let order: Table = flick.get("_order")?;
     let ptables: Table = flick.get("_pickers")?;
     for name in order.sequence_values::<String>() {
         let name = name?;
         let t: Table = ptables.get(name.as_str())?;
-        let spec = parse_picker(&name, &t, &theme, &window, &preview)
+        let ov: Option<Table> = match &overrides {
+            Some(o) => o.get(name.as_str())?,
+            None => None,
+        };
+        let mut spec = parse_picker(&name, &t, &theme, &window, &preview)
             .map_err(|e| anyhow::anyhow!("picker {name:?}: {e}"))?;
-        if let Some(hk) = t.get::<Option<String>>("hotkey")? {
+        let mut hotkey: Option<String> = t.get("hotkey")?;
+        if let Some(ov) = &ov {
+            apply_overrides(&mut spec, ov)
+                .map_err(|e| anyhow::anyhow!("pickers.{name}: {e}"))?;
+            if let Some(hk) = ov.get::<Option<String>>("hotkey")? {
+                hotkey = Some(hk);
+            }
+        }
+        if let Some(hk) = hotkey {
             hotkeys.push((hk, name.clone()));
         }
         pickers.push(spec);
@@ -599,6 +616,21 @@ fn parse_picker(
         theme: parse_theme(t.get("theme")?, theme)?,
         preview: parse_preview(t.get("preview_window")?, preview)?,
     })
+}
+
+/// `pickers = { web = {...} }` entry: preview, window, theme, prompt,
+/// placeholder (hotkey is handled by the caller).
+fn apply_overrides(spec: &mut PickerSpec, ov: &Table) -> anyhow::Result<()> {
+    spec.preview = parse_preview(ov.get("preview")?, &spec.preview)?;
+    spec.window = parse_window(ov.get("window")?, &spec.window)?;
+    spec.theme = parse_theme(ov.get("theme")?, &spec.theme)?;
+    if let Some(p) = ov.get::<Option<String>>("prompt")? {
+        spec.prompt = p;
+    }
+    if let Some(p) = ov.get::<Option<String>>("placeholder")? {
+        spec.placeholder = p;
+    }
+    Ok(())
 }
 
 fn parse_refresh(v: Value) -> anyhow::Result<Refresh> {

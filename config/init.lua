@@ -18,21 +18,31 @@ flick.setup({
 		screen = "mouse", -- "mouse" | "main"
 	},
 
-	preview = { width = 0.42, visible = true },
+	preview = { width = 0.42, visible = false },
 
 	-- Defaults are plain macOS: arrows, page up/down, cmd-up/down, escape.
 	-- Built-ins: down up page_down page_up first last close
 	-- toggle_preview clear reload noop.
+	-- Karabiner turns physical Ctrl into Cmd outside terminals, and flick never
+	-- becomes the frontmost app, so the same keypress arrives as ctrl-n or
+	-- cmd-n depending on what's behind the popup. Bind both.
 	keys = {
-		["ctrl-n"] = "down",
-		["ctrl-p"] = "up",
+		["cmd-n"] = "down",
+		["cmd-p"] = "up",
 	},
 
 	footer = true,
+
+	-- Per-picker overrides. Anything here wins over the globals above.
+	-- Keys: hotkey, preview, window, theme, prompt, placeholder.
+	pickers = {
+		web = {
+			hotkey = "hyper+g",
+			preview = false,
+		},
+	},
 })
 
 local web = require("web")
 web.opts.open_tabs = false -- needs Chrome running with --remote-debugging-port
-web.setup({
-	hotkey = "hyper+g",
-})
+web.setup()
