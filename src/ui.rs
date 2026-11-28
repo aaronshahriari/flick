@@ -830,7 +830,6 @@ impl Render for Launcher {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme();
         let spec = self.picker.clone();
-        let footer = self.config.as_ref().is_none_or(|c| c.footer);
 
         let list = uniform_list(
             "rows",
@@ -886,7 +885,7 @@ impl Render for Launcher {
             .child(self.render_input(&theme))
             .child(div().flex_none().h(px(theme.border_width)).bg(theme.border))
             .child(body);
-        if footer && let Some(spec) = &spec {
+        if let Some(spec) = spec.as_ref().filter(|s| s.footer) {
             root = root.child(self.render_footer(&theme, spec));
         }
         root

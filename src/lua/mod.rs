@@ -530,7 +530,7 @@ fn read_config(lua: &Lua) -> anyhow::Result<Config> {
             Some(o) => o.get(name.as_str())?,
             None => None,
         };
-        let mut spec = parse_picker(&name, &t, &theme, &window, &preview)
+        let mut spec = parse_picker(&name, &t, &theme, &window, &preview, footer)
             .map_err(|e| anyhow::anyhow!("picker {name:?}: {e}"))?;
         let mut hotkey: Option<String> = t.get("hotkey")?;
         if let Some(ov) = &ov {
@@ -549,7 +549,6 @@ fn read_config(lua: &Lua) -> anyhow::Result<Config> {
     Ok(Config {
         theme,
         keys,
-        footer,
         hotkeys,
         pickers,
     })
@@ -561,6 +560,7 @@ fn parse_picker(
     theme: &Theme,
     window: &WindowCfg,
     preview: &PreviewCfg,
+    footer: bool,
 ) -> anyhow::Result<PickerSpec> {
     let mut sources = vec![];
     if let Some(list) = t.get::<Option<Table>>("sources")? {
@@ -615,15 +615,19 @@ fn parse_picker(
         window: parse_window(t.get("window")?, window)?,
         theme: parse_theme(t.get("theme")?, theme)?,
         preview: parse_preview(t.get("preview_window")?, preview)?,
+        footer: t.get::<Option<bool>>("footer")?.unwrap_or(footer),
     })
 }
 
-/// `pickers = { web = {...} }` entry: preview, window, theme, prompt,
+/// `pickers = { web = {...} }` entry: preview, footer, window, theme, prompt,
 /// placeholder (hotkey is handled by the caller).
 fn apply_overrides(spec: &mut PickerSpec, ov: &Table) -> anyhow::Result<()> {
     spec.preview = parse_preview(ov.get("preview")?, &spec.preview)?;
     spec.window = parse_window(ov.get("window")?, &spec.window)?;
     spec.theme = parse_theme(ov.get("theme")?, &spec.theme)?;
+    if let Some(f) = ov.get::<Option<bool>>("footer")? {
+        spec.footer = f;
+    }
     if let Some(p) = ov.get::<Option<String>>("prompt")? {
         spec.prompt = p;
     }

@@ -31,10 +31,10 @@ flick.setup({
 		["cmd-p"] = "up",
 	},
 
-	footer = true,
+	footer = true, -- key-hint bar at the bottom
 
 	-- Per-picker overrides. Anything here wins over the globals above.
-	-- Keys: hotkey, preview, window, theme, prompt, placeholder.
+	-- Keys: hotkey, preview, footer, window, theme, prompt, placeholder.
 	pickers = {
 		web = {
 			hotkey = "hyper+g",

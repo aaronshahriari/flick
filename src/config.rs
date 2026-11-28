@@ -210,6 +210,8 @@ pub struct PickerSpec {
     pub window: WindowCfg,
     pub theme: Theme,
     pub preview: PreviewCfg,
+    /// Show the key-hint bar at the bottom.
+    pub footer: bool,
 }
 
 impl PickerSpec {
@@ -222,7 +224,6 @@ impl PickerSpec {
 pub struct Config {
     pub theme: Theme,
     pub keys: HashMap<String, Builtin>,
-    pub footer: bool,
     /// (hotkey string, picker name)
     pub hotkeys: Vec<(String, String)>,
     pub pickers: Vec<PickerSpec>,
