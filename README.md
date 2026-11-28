@@ -16,8 +16,8 @@ cargo build --release
 flick toggle web                   # from skhd / Hammerspoon / a shell
 ```
 
-- Config: `~/.config/flick/init.lua` (or `$FLICK_CONFIG`), with modules under
-  `~/.config/flick/lua/`. Saving any `.lua` file there reloads it.
+- Config: `~/.config/flick/init.lua` (or `$FLICK_CONFIG`), the theme in
+  `theme.lua` next to it, and picker modules under `~/.config/flick/lua/`. Saving any `.lua` file there reloads it.
 - Log: `~/.cache/flick/flick.log` (Lua `print()` goes here too).
 - CLI: `flick open <picker> [query]`, `toggle <picker>`, `hide`, `reload`,
   `list`, `quit`. It talks to the daemon over `~/.cache/flick/flick.sock`.
@@ -54,7 +54,8 @@ flick.setup {
     screen = "mouse" | "main",
   },
   preview = { width = 0.42, visible = true },
-  keys = { ["ctrl-j"] = "down", ... },  -- down up page_down page_up first last
+  -- Defaults: arrows, pageup/pagedown, cmd-up/cmd-down, escape. Add your own:
+  keys = { ["ctrl-n"] = "down", ... },  -- down up page_down page_up first last
                                         -- close toggle_preview clear reload noop
   footer = true,
 }

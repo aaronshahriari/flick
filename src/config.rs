@@ -153,23 +153,18 @@ impl Builtin {
     }
 }
 
+/// Plain macOS-standard navigation only. Anything vim/emacs-flavoured belongs
+/// in the user's `keys = {...}`.
 pub fn default_keys() -> HashMap<String, Builtin> {
     use Builtin::*;
     [
         ("down", Down),
         ("up", Up),
-        ("ctrl-n", Down),
-        ("ctrl-p", Up),
-        ("ctrl-j", Down),
-        ("ctrl-k", Up),
         ("pagedown", PageDown),
         ("pageup", PageUp),
         ("cmd-up", First),
         ("cmd-down", Last),
         ("escape", Close),
-        ("ctrl-c", Close),
-        ("ctrl-/", TogglePreview),
-        ("cmd-r", Reload),
     ]
     .into_iter()
     .map(|(k, v)| (k.to_string(), v))
