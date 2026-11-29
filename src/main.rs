@@ -1,5 +1,4 @@
 mod config;
-mod hotkeys;
 mod ipc;
 mod lua;
 mod matcher;
@@ -8,10 +7,7 @@ mod paths;
 mod platform;
 mod ui;
 
-use gpui::{
-    App, AppContext, Application, Bounds, WindowBackgroundAppearance, WindowBounds, WindowKind,
-    WindowOptions, px, size,
-};
+use gpui::{App, AppContext};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -23,7 +19,13 @@ USAGE:
   flick [daemon]            run the launcher (once, at login)
   flick open <picker> [q]   show a picker, optionally with a query
   flick toggle <picker>     show, or hide if already showing
-  flick hide | reload | list | quit
+  flick hide                hide the launcher
+  flick reload              reload the Lua config
+  flick list                list picker names
+  flick quit                stop the daemon
+
+open/toggle/reload start the daemon if it isn't running. Bind them in your
+window manager, e.g. Hyprland: o.bind(\"SUPER + SPACE\", \"Flick\", \"flick toggle web\")
 
 Config: $FLICK_CONFIG or ~/.config/flick/init.lua
 Log:    ~/.cache/flick/flick.log";
@@ -49,7 +51,7 @@ fn main() {
     match args.first().map(String::as_str) {
         None | Some("daemon") | Some("run") => daemon(),
         Some("-h") | Some("--help") | Some("help") => println!("{USAGE}"),
-        Some(_) => match ipc::send(&args) {
+        Some(_) => match send_or_start(&args) {
             Ok(reply) => {
                 if let Some(err) = reply.strip_prefix("err ") {
                     eprintln!("flick: {err}");
@@ -67,6 +69,33 @@ fn main() {
     }
 }
 
+/// Send a CLI command to the daemon, starting the daemon first if it isn't
+/// running (so a key bound to `flick toggle web` works from a cold start).
+/// `quit`, `hide` and `list` don't start one.
+fn send_or_start(args: &[String]) -> anyhow::Result<String> {
+    if ipc::is_running() || args[0] == "list" {
+        return ipc::send(args);
+    }
+    if matches!(args[0].as_str(), "quit" | "hide") {
+        return Ok("ok".into()); // nothing running, nothing to do
+    }
+    ipc::Command::parse(args).map_err(anyhow::Error::msg)?;
+    let exe = std::env::current_exe()?;
+    std::process::Command::new(exe)
+        .arg("daemon")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()?;
+    for _ in 0..50 {
+        std::thread::sleep(Duration::from_millis(50));
+        if ipc::is_running() {
+            return ipc::send(args);
+        }
+    }
+    anyhow::bail!("daemon didn't start; see {}", paths::log_path().display())
+}
+
 fn daemon() {
     if ipc::is_running() {
         eprintln!("flick: already running");
@@ -76,40 +105,22 @@ fn daemon() {
     let config_path = paths::config_path();
     log(&format!("starting, config {}", config_path.display()));
 
-    Application::new().run(move |cx: &mut App| {
-        platform::set_accessory_policy();
+    platform::application().run(move |cx: &mut App| {
         let lua = lua::LuaHandle::spawn(config_path.clone());
-
-        let bounds = Bounds::centered(None, size(px(760.), px(460.)), cx);
-        let window = cx
-            .open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    titlebar: None,
-                    focus: false,
-                    show: false,
-                    kind: WindowKind::PopUp,
-                    is_movable: false,
-                    is_resizable: false,
-                    is_minimizable: false,
-                    window_background: WindowBackgroundAppearance::Blurred,
-                    app_id: Some("flick".into()),
-                    ..Default::default()
-                },
-                |window, cx| cx.new(|cx| ui::Launcher::new(lua, window, cx)),
-            )
-            .expect("open window");
+        let launcher = cx.new(|cx| ui::Launcher::new(lua, cx));
+        platform::init(&launcher, cx);
 
         // IPC: `flick open web` etc.
         let (ipc_tx, ipc_rx) = smol::channel::unbounded();
         if let Err(e) = ipc::serve(ipc_tx) {
             log(&format!("ipc: can't listen: {e}"));
         }
+        let l = launcher.clone();
         cx.spawn(async move |cx| {
+            let launcher = l;
             while let Ok((cmd, reply)) = ipc_rx.recv().await {
-                let out = window
-                    .update(cx, |view, window, cx| view.command(cmd, window, cx))
-                    .unwrap_or_else(|e| format!("err {e}"));
+                let out = platform::update_launcher(&launcher, cx, |view, cx| view.command(cmd, cx))
+                    .unwrap_or_else(|| "err shutting down".into());
                 reply.try_send(out).ok();
             }
         })
@@ -117,16 +128,16 @@ fn daemon() {
 
         // Global hotkeys.
         let (hk_tx, hk_rx) = smol::channel::unbounded();
-        hotkeys::Hotkeys::listen(hk_tx);
+        platform::Hotkeys::listen(hk_tx);
+        let l = launcher.clone();
         cx.spawn(async move |cx| {
+            let launcher = l;
             while let Ok(id) = hk_rx.recv().await {
-                window
-                    .update(cx, |view, window, cx| {
-                        if let Some(picker) = view.hotkey_picker(id) {
-                            view.command(ipc::Command::Toggle { picker }, window, cx);
-                        }
-                    })
-                    .ok();
+                platform::update_launcher(&launcher, cx, |view, cx| {
+                    if let Some(picker) = view.hotkey_picker(id) {
+                        view.command(ipc::Command::Toggle { picker }, cx);
+                    }
+                });
             }
         })
         .detach();
@@ -139,9 +150,7 @@ fn daemon() {
         cx.spawn(async move |cx| {
             while watch_rx.recv().await.is_ok() {
                 log("config changed, reloading");
-                window
-                    .update(cx, |view, window, cx| view.reload(window, cx))
-                    .ok();
+                platform::update_launcher(&launcher, cx, |view, cx| view.reload(cx));
             }
         })
         .detach();

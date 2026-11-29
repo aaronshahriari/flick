@@ -2,7 +2,7 @@
 //! the tables passed to `flick.setup{}` / `flick.picker()`; the UI only ever
 //! sees these structs, never Lua values.
 
-use gpui::{Hsla, Rgba, SharedString};
+use gpui::{Hsla, SharedString};
 use std::collections::HashMap;
 
 #[derive(Clone, Debug)]
@@ -78,6 +78,8 @@ pub struct WindowCfg {
     pub offset_x: f32,
     pub offset_y: f32,
     pub screen: ScreenSel,
+    /// Size the height to fit this many result rows (overrides `height`).
+    pub max_rows: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -98,6 +100,7 @@ impl Default for WindowCfg {
             offset_x: 0.0,
             offset_y: 0.0,
             screen: ScreenSel::Mouse,
+            max_rows: None,
         }
     }
 }
@@ -212,6 +215,8 @@ pub struct PickerSpec {
     pub preview: PreviewCfg,
     /// Show the key-hint bar at the bottom.
     pub footer: bool,
+    /// Down on the last row goes to the first (and Up on the first to the last).
+    pub wrap: bool,
 }
 
 impl PickerSpec {
@@ -250,15 +255,11 @@ pub fn parse_color(s: &str) -> Option<Hsla> {
         8 => (byte(0)?, byte(2)?, byte(4)?, byte(6)?),
         _ => return None,
     };
-    Some(
-        Rgba {
-            r: r as f32 / 255.0,
-            g: g as f32 / 255.0,
-            b: b as f32 / 255.0,
-            a: a as f32 / 255.0,
-        }
-        .into(),
-    )
+    let rgba = gpui::rgba(u32::from_be_bytes([r, g, b, a]));
+    #[cfg(target_os = "linux")]
+    return Some(gpui::rgb_to_hsla(rgba));
+    #[cfg(not(target_os = "linux"))]
+    return Some(rgba.into());
 }
 
 pub fn color(s: &str) -> Hsla {

@@ -1,151 +1,215 @@
-# flick
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/mark-dark.png">
+    <img src="assets/mark-light.png" width="200" alt="flick">
+  </picture>
+</p>
 
-A fast macOS launcher built on [GPUI](https://gpui.rs) (Zed's GPU UI framework)
-where everything the launcher shows and does is defined in Lua.
+<h1 align="center">flick</h1>
 
-The Rust side is a generic picker: a non-activating popup panel (like
-Spotlight), a fuzzy-filtered virtual list (nucleo, fzf syntax), a preview pane
-and a footer of key hints. Lua decides where items come from, what keys do and
-what the preview shows.
+<p align="center">A fast launcher. Lua decides what it shows.</p>
 
-## Run
+<p align="center">
+  <sub>
+    <a href="LICENSE">MIT</a>
+    &nbsp;·&nbsp; macOS
+    &nbsp;·&nbsp; Linux
+    &nbsp;·&nbsp; <a href="https://gpui.rs">GPUI</a>
+  </sub>
+</p>
+
+---
+
+<table>
+<tr>
+<td width="50%" valign="top">
+
+**Install**
 
 ```sh
-cargo build --release
-./target/release/flick daemon      # or: scripts/install.sh --agent (login agent)
-flick toggle web                   # from skhd / Hammerspoon / a shell
+# binary, and a config if you don't have one
+curl -fsSL https://raw.githubusercontent.com/aaronshahriari/flick/master/install.sh | sh
+
+# also start at login
+curl -fsSL https://raw.githubusercontent.com/aaronshahriari/flick/master/install.sh | sh -s -- --agent
 ```
 
-- Config: `~/.config/flick/init.lua` (or `$FLICK_CONFIG`), the theme in
-  `theme.lua` next to it, and picker modules under `~/.config/flick/lua/`. Saving any `.lua` file there reloads it.
-- Log: `~/.cache/flick/flick.log` (Lua `print()` goes here too).
-- CLI: `flick open <picker> [query]`, `toggle <picker>`, `hide`, `reload`,
-  `list`, `quit`. It talks to the daemon over `~/.cache/flick/flick.sock`.
+Same command on macOS and Linux. From a checkout: `./install.sh`.
 
-## Architecture
+Needs [Rust](https://rustup.rs). On Linux, also `wayland libxkbcommon libxkbcommon-x11 libxcb fontconfig freetype2` and a Vulkan driver.
+
+An existing config is left alone.
+
+</td>
+<td width="50%" valign="top">
+
+**Open**
+
+```sh
+flick toggle web
+```
+
+`open`, `toggle`, and `reload` start the daemon if it isn't running.
 
 ```
-hotkey / CLI ──► UI thread (GPUI) ──requests──► Lua thread (mlua, Lua 5.4)
-                 matching, render  ◄──items────  sources, actions, previews
+# Hyprland
+bind = SUPER, G, exec, flick toggle web
+
+# skhd
+hyper - g : flick toggle web
 ```
 
-Lua runs on its own thread, so a slow source never blocks typing or drawing.
-Items are cached per picker and shown the moment the picker opens. Sources then
-refresh in the background according to their `refresh` policy.
+macOS can bind in config: `hotkey = "hyper+g"`. No Accessibility permission.
+Linux ignores `hotkey`. Bind the CLI. `cmd` means Super.
 
-## Lua API
+Wayland draws a layer-shell overlay, or a normal window if the compositor has none. Click outside to dismiss.
 
-### Global options
+</td>
+</tr>
+</table>
+
+---
+
+## Config
+
+| | |
+|---|---|
+| Entry | `$FLICK_CONFIG`, else `$XDG_CONFIG_HOME/flick/init.lua`, else `~/.config/flick/init.lua` |
+| Modules | beside `init.lua`, or under `lua/`. `require "web"` loads `lua/web.lua` |
+| Log | `~/.cache/flick/flick.log`. Lua `print` goes here |
+| Socket | `~/.cache/flick/flick.sock` |
+| Binary | `~/.local/bin/flick` |
+
+```
+~/.config/flick/
+├── init.lua       setup, and which pickers to load
+├── theme.lua      colours, type, sizes
+└── lua/
+    └── web.lua    bookmarks, h: history, search
+```
+
+`themes/night.lua` is `require("themes.night")`. Saving any `.lua` here reloads. Errors show in the popup and the log.
+
+The installer copies this tree. The shipped picker is `web`.
+
+### init.lua
 
 ```lua
 flick.setup {
-  theme = {
-    background, foreground, muted, accent, selection, selection_foreground,
-    border, match, preview_background, error,      -- "#rrggbb" / "#rrggbbaa"
-    font, mono_font, font_size, input_font_size,
-    row_height, radius, border_width, padding, icon_size,
-    subtitle = "below" | "inline" | "hidden",
-    blur = true,                                   -- native vibrancy behind translucent bg
-  },
+  theme = require("theme"),
   window = {
-    width, height,
-    position = "center" | "top" | "bottom" | "top-left" | ... | { x = 0.5, y = 0.25 },
-    offset = { x = 0, y = 0 },
-    screen = "mouse" | "main",
+    width = 760,
+    max_rows = 5,                 -- or height = 560. a picker's own value wins
+    position = "top",             -- center top bottom left right
+                                  -- top-left top-right bottom-left bottom-right
+                                  -- or { x = 0.5, y = 0.25 }   0 = edge, 1 = far edge
+    offset = { x = 0, y = 0 },    -- px, after position
+    screen = "mouse",             -- mouse | main
   },
-  preview = { width = 0.42, visible = true },
-  -- Defaults: arrows, pageup/pagedown, cmd-up/cmd-down, escape. Add your own:
-  keys = { ["ctrl-n"] = "down", ... },  -- down up page_down page_up first last
-                                        -- close toggle_preview clear reload noop
-  footer = true,                        -- key-hint bar at the bottom
-  -- Per-picker overrides; win over the globals and the picker module.
-  pickers = {
-    web  = { hotkey = "hyper+g", preview = false, footer = false },
-    clip = { preview = { width = 0.5 }, window = { position = "center" } },
-  },  -- keys: hotkey, preview, footer, window, theme, prompt, placeholder
+  preview = { width = 0.42, visible = false },
+  keys = { ["ctrl-n"] = "down", ["ctrl-p"] = "up" },
+  footer = true,                  -- key-hint bar
+  wrap = false,                   -- true: down on the last row jumps to the top
+  pickers = {                     -- wins over the picker module
+    web = { hotkey = "hyper+g", preview = false, footer = false },
+  },
 }
-flick.bind("hyper+g", "web")           -- global hotkey ("hyper" = cmd+ctrl+alt, "meh" = ctrl+alt+shift)
+
+require("web").setup()
+flick.bind("hyper+g", "web")      -- macOS. same as hotkey above
 ```
 
-### Pickers
+**Theme.** `"#rrggbb"` or `"#rrggbbaa"`. Below `ff` is see-through. `blur = true` blurs behind it. On Hyprland that also needs `decoration:blur`.
+
+`background` `foreground` `muted` `accent` `selection` `selection_foreground` `border` `match` `preview_background` `error`
+`font` `mono_font` `font_size` `input_font_size` `row_height` `subtitle` (`below` `inline` `hidden`) `icon_size` `radius` `border_width` `padding` `blur`
+
+`font` is an installed family.
+
+**Keys.** Defaults: arrows, page up/down, `cmd-up`, `cmd-down`, escape.
+`down` `up` `page_down` `page_up` `first` `last` `close` `toggle_preview` `clear` `reload` `noop`
+
+`hyper` is cmd+ctrl+alt. `meh` is ctrl+alt+shift. `cmd`, `super`, and `win` are one key.
+
+Override keys: `hotkey` `preview` `footer` `wrap` `window` `theme` `prompt` `placeholder`.
+
+### Picker
+
+One file, loaded from `init.lua`.
 
 ```lua
 flick.picker("name", {
-  prompt = "❯", placeholder = "Search…",
-  hotkey = "hyper+shift+g",
+  prompt = "❯",
+  placeholder = "Search…",
+  hotkey = "hyper+shift+g",       -- macOS only
 
-  -- One list...
-  items = function(ctx) return { {title=..., ...}, ... } end,
-  -- ...or several sources. A source with a prefix only joins in (alone) when
-  -- the query starts with it, and is only loaded then.
+  items = function(ctx) return { { title = "…", url = "…" } } end,
+  -- or sources. a prefix source loads only when the query starts with it.
   sources = {
     { name = "bookmarks", items = fn },
     { name = "history", prefix = "h:", items = fn, refresh = 60 },
   },
-  -- refresh: "open" (default: reload on every open, showing the cached list
-  -- meanwhile) | "never" (once per config load) | seconds.
+  -- refresh: "open" (default: show the cache, then reload) | "never" | seconds
 
-  -- Extra rows computed from the typed text (not fuzzy-filtered). Return a
-  -- list, or { items = {...}, exclusive = true } to hide the sources.
-  query = function(q, ctx) return {...} end,
-  query_position = "bottom" | "top",
+  query = function(q, ctx) return {} end,   -- extra rows, not fuzzy-matched
+  query_position = "bottom",                -- or "top"
+  -- { items = {...}, exclusive = true } hides the sources
 
-  -- Keys -> functions. `enter` also runs with item == nil when nothing matches
-  -- (use ctx.query). With a label, the key shows in the footer.
   actions = {
-    enter = { label = "open", run = function(item, ctx) ... end },
-    ["alt-enter"] = function(item, ctx) ... end,
+    enter = { label = "open", run = function(item, ctx) end }, -- label shows in the footer
+    ["alt-enter"] = function(item, ctx) end, -- enter also runs with item == nil; use ctx.query
   },
 
   preview = function(item, ctx)
-    return { image = "/path.png", title = "...", text = "...", mono = false,
-             meta = { {"kind", "bookmark"} } }
+    return { title = "…", text = "…", image = "/path.png", mono = false,
+             meta = { { "kind", "bookmark" } } }
   end,
-
-  window = {...}, theme = {...}, preview_window = {...},  -- per-picker overrides
 })
 ```
 
-**Items** are tables. The UI reads `title`, `subtitle`, `icon` (an image path,
-or text such as an emoji or nerd-font glyph), `badge` and `match` (the text to
-fuzzy-match instead of the title). Any other fields are yours: actions and
-previews receive your original table.
+Titles are fuzzy-matched, fzf syntax. `match` matches something other than the title.
 
-With no `enter` action, flick opens `item.url` or `item.path`, or spawns
-`item.cmd`.
+The UI reads `title`, `subtitle`, `icon` (image path, emoji, or a glyph), and `badge`. Other fields are yours. Actions and previews get your table back.
 
-**ctx** has `ctx.query`, `ctx.key` and `ctx.picker`. Its methods change what
-happens after an action runs. By default the popup hides.
-`ctx:keep_open()`, `ctx:set_query(q)`, `ctx:refresh()`, `ctx:open("picker", q)`.
+No `enter` action: flick opens `url` or `path`, or spawns `cmd`.
+
+The popup hides after an action, unless you call `ctx:keep_open()`, `ctx:set_query(q)`, `ctx:refresh()`, or `ctx:open("picker", q)`. Also `ctx.query`, `ctx.key`, `ctx.picker`.
 
 ### Helpers
 
 | | |
 |---|---|
-| `flick.open(target, {app=, new=, background=, args={}})` | `/usr/bin/open` |
-| `flick.spawn(cmd, {cwd=, env=})` | fire and forget. A string runs through `sh -c`; a table is argv |
-| `flick.run(cmd, {input=, cwd=, env=})` | → `stdout, code, stderr` |
-| `flick.osascript(src, lang?)` | → `stdout, code` |
-| `flick.sqlite(path, sql, params?, {copy=true})` | → rows. Snapshots the DB first, so locked browser DBs work |
-| `flick.http.get(url, {timeout=, headers=})` | → `body, status` |
-| `flick.json.decode / encode / read(path)` | |
-| `flick.read_file / write_file / exists / mtime / list_dir / mkdir / expand` | |
-| `flick.clipboard.get / set` | |
-| `flick.url_encode / sha1 / md5` | |
-| `flick.notify(title, body)`, `flick.log(msg)` | |
-| `flick.trim / split / starts_with / ends_with / walk` | |
-| `flick.home / config_dir / cache_dir` | |
+| `flick.os` | `"macos"` or `"linux"` |
+| `flick.home` `config_dir` `cache_dir` | |
+| `flick.open(target, {app=, new=, background=, args=})` | macOS `open`. Linux: `xdg-open`, or run `app` with `args` |
+| `flick.spawn(cmd, {cwd=, env=})` | a string runs in `sh -c`. a table is argv |
+| `flick.run(cmd, {input=, cwd=, env=})` | `stdout, code, stderr` |
+| `flick.osascript(src)` | macOS |
+| `flick.sqlite(path, sql, params)` | rows. snapshots first, so a locked browser DB works |
+| `flick.http.get(url, {timeout=, headers=})` | `body, status` |
+| `flick.json.decode` `encode` `read(path)` | |
+| `flick.read_file` `write_file` `exists` `mtime` `list_dir` `mkdir` `expand` | |
+| `flick.clipboard.get` `set` | |
+| `flick.url_encode` `sha1` `md5` | |
+| `flick.notify(title, body)` `flick.log(msg)` | |
+| `flick.trim` `split` `starts_with` `ends_with` `walk` | |
 
-## Layout
+On Linux those call `xdg-open`, `wl-copy` / `wl-paste` (or `xclip`), and `notify-send`.
 
-```
-src/
-  main.rs      CLI + daemon wiring (window, IPC, hotkeys, config watcher)
-  ui.rs        the launcher view: input, list, preview, footer, key handling
-  lua/         Lua runtime thread, config parsing, flick.* API, prelude.lua
-  matcher.rs   nucleo fuzzy matching + highlight ranges
-  platform.rs  AppKit bits: accessory app, show/hide/position the panel
-  hotkeys.rs   global hotkeys (Carbon, no Accessibility permission)
-  ipc.rs       unix-socket command protocol
-config/        example config (symlinked to ~/.config/flick)
-```
+---
+
+## Commands
+
+| | |
+|---|---|
+| `flick` | run the daemon |
+| `flick open <picker> [query]` | show |
+| `flick toggle <picker>` | show, or hide if it is showing |
+| `flick hide` | |
+| `flick reload` | reread config |
+| `flick list` | picker names |
+| `flick quit` | stop. a login service does not restart a clean exit |
+
+---
+
+<p align="center"><sub><a href="LICENSE">MIT</a> · 2026 Aaron Shahriari</sub></p>

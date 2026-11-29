@@ -3,21 +3,38 @@
 //! from the Lua config; this file only knows how to draw and route keys.
 
 use crate::config::{Builtin, Config, PickerSpec, Refresh, SubtitleMode, Theme};
-use crate::hotkeys::Hotkeys;
 use crate::ipc::Command;
 use crate::lua::LuaHandle;
 use crate::matcher::Matcher;
 use crate::model::*;
-use crate::platform;
+use crate::platform::{self, Hotkeys};
 use gpui::{
-    App, Context, FocusHandle, FontWeight, HighlightStyle, KeyDownEvent, ObjectFit,
-    ScrollStrategy, SharedString, StyledText, UniformListScrollHandle, Window,
-    WindowBackgroundAppearance, div, img, prelude::*, px, relative, uniform_list,
+    AnyWindowHandle, App, Context, FocusHandle, FontWeight, HighlightStyle, KeyDownEvent,
+    ObjectFit, ScrollStrategy, SharedString, StyledText, Subscription, UniformListScrollHandle,
+    Window, div, img, prelude::*, px, relative, uniform_list,
 };
 use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
 use std::time::Instant;
+
+// Fixed parts of the panel's height; `height_for_rows` adds them up.
+const LIST_PADDING_Y: f32 = 6.;
+const FOOTER_HEIGHT: f32 = 30.;
+
+fn input_height(theme: &Theme) -> f32 {
+    theme.input_font_size * 3.0
+}
+
+/// Panel height that shows exactly `rows` result rows: outer border, input,
+/// divider, list padding, the rows, and the footer if it's on.
+pub fn height_for_rows(theme: &Theme, footer: bool, rows: u32) -> f32 {
+    theme.border_width * 3.0
+        + input_height(theme)
+        + LIST_PADDING_Y * 2.0
+        + rows as f32 * theme.row_height
+        + if footer { FOOTER_HEIGHT } else { 0.0 }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RowRef {
@@ -57,18 +74,17 @@ pub struct Launcher {
     error: Option<String>,
     hotkeys: Hotkeys,
     pending_open: Option<(String, Option<String>)>,
+    /// The window we draw in. macOS keeps one panel for the app's lifetime;
+    /// Linux opens a fresh overlay on every show, so this is `None` while hidden.
+    window: Option<AnyWindowHandle>,
+    _window_activation: Option<Subscription>,
+    /// The window covers the whole screen (a Wayland layer-shell overlay) and
+    /// the panel is drawn inside it at the configured position.
+    overlay: bool,
 }
 
 impl Launcher {
-    pub fn new(lua: LuaHandle, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        // Clicking anywhere else dismisses us, like Spotlight.
-        cx.observe_window_activation(window, |this, window, cx| {
-            if this.visible && !window.is_window_active() {
-                this.hide(window, cx);
-            }
-        })
-        .detach();
-
+    pub fn new(lua: LuaHandle, cx: &mut Context<Self>) -> Self {
         let this = Self {
             lua,
             config: None,
@@ -91,9 +107,49 @@ impl Launcher {
             error: None,
             hotkeys: Hotkeys::new(),
             pending_open: None,
+            window: None,
+            _window_activation: None,
+            overlay: false,
         };
-        this.reload(window, cx);
+        this.reload(cx);
         this
+    }
+
+    /// Called by the platform layer when it creates a window for us.
+    pub fn attach(&mut self, window: &mut Window, overlay: bool, cx: &mut Context<Self>) {
+        self.window = Some(window.window_handle());
+        self.overlay = overlay;
+        // Clicking anywhere else dismisses us, like Spotlight.
+        self._window_activation = Some(cx.observe_window_activation(window, |this, window, cx| {
+            if this.visible && !window.is_window_active() {
+                crate::log("lost focus, hiding");
+                this.hide(cx);
+            }
+        }));
+    }
+
+    /// The platform layer saw our window go away (e.g. the compositor closed it).
+    pub fn detach(&mut self, cx: &mut Context<Self>) {
+        crate::log("window closed externally");
+        self.window = None;
+        self._window_activation = None;
+        self.hide(cx);
+    }
+
+    pub fn window(&self) -> Option<AnyWindowHandle> {
+        self.window
+    }
+
+    pub fn is_overlay(&self) -> bool {
+        self.overlay
+    }
+
+    pub fn is_visible(&self) -> bool {
+        self.visible
+    }
+
+    pub fn focus_handle(&self) -> FocusHandle {
+        self.focus.clone()
     }
 
     pub fn hotkey_picker(&self, id: u32) -> Option<String> {
@@ -102,25 +158,25 @@ impl Launcher {
 
     // ── commands ─────────────────────────────────────────────────────────
 
-    pub fn command(&mut self, cmd: Command, window: &mut Window, cx: &mut Context<Self>) -> String {
+    pub fn command(&mut self, cmd: Command, cx: &mut Context<Self>) -> String {
         match cmd {
-            Command::Open { picker, query } => self.open(&picker, query, window, cx),
+            Command::Open { picker, query } => self.open(&picker, query, cx),
             Command::Toggle { picker } => {
                 let showing = self.visible
                     && self.picker.as_ref().is_some_and(|p| p.name == picker);
                 if showing {
-                    self.hide(window, cx);
+                    self.hide(cx);
                     "ok".into()
                 } else {
-                    self.open(&picker, None, window, cx)
+                    self.open(&picker, None, cx)
                 }
             }
             Command::Hide => {
-                self.hide(window, cx);
+                self.hide(cx);
                 "ok".into()
             }
             Command::Reload => {
-                self.reload(window, cx);
+                self.reload(cx);
                 "ok".into()
             }
             Command::List => self
@@ -141,11 +197,11 @@ impl Launcher {
         }
     }
 
-    pub fn reload(&self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn reload(&self, cx: &mut Context<Self>) {
         let lua = self.lua.clone();
-        cx.spawn_in(window, async move |this, cx| {
+        cx.spawn(async move |this, cx| {
             let result = lua.load().await;
-            this.update_in(cx, |this, window, cx| match result {
+            this.update(cx, |this, cx| match result {
                 Ok(config) => {
                     crate::log(&format!(
                         "config loaded: {} picker(s), {} hotkey(s)",
@@ -160,12 +216,12 @@ impl Launcher {
                     this.previews.clear();
                     this.error = None;
                     if let Some((p, q)) = this.pending_open.take() {
-                        this.open(&p, q, window, cx);
+                        this.open(&p, q, cx);
                     } else if this.visible {
                         // Re-open the current picker against the new config.
                         if let Some(name) = this.picker.as_ref().map(|p| p.name.clone()) {
                             let q = this.query.clone();
-                            this.open(&name, Some(q), window, cx);
+                            this.open(&name, Some(q), cx);
                         }
                     }
                     cx.notify();
@@ -185,7 +241,6 @@ impl Launcher {
         &mut self,
         name: &str,
         query: Option<String>,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> String {
         let Some(config) = self.config.clone() else {
@@ -206,12 +261,6 @@ impl Launcher {
         self.preview_visible = spec.preview.visible;
         self.error = None;
 
-        window.set_background_appearance(if spec.theme.blur {
-            WindowBackgroundAppearance::Blurred
-        } else {
-            WindowBackgroundAppearance::Transparent
-        });
-
         // Show whatever we have cached right away, then refresh what's stale.
         let data = self.data.entry(spec.name.clone()).or_default();
         let n = spec.sources.len();
@@ -219,24 +268,35 @@ impl Launcher {
         data.loaded_at.resize(n, None);
         data.loaded_session.resize(n, 0);
         data.loading.resize(n, false);
-        self.ensure_sources(window, cx);
+        self.ensure_sources(cx);
 
         self.refilter(cx);
-        self.run_query(window, cx);
+        self.run_query(cx);
 
-        platform::show(window, &spec.window);
-        window.focus(&self.focus);
         self.visible = true;
+        // The window may be mid-update (we're often called from its key
+        // handler), so touch it once the current effect cycle is done.
+        let launcher = cx.entity();
+        let request = platform::ShowRequest {
+            window: spec.window.clone(),
+            blur: spec.theme.blur,
+        };
+        cx.defer(move |cx| platform::show(&launcher, request, cx));
         cx.notify();
         "ok".into()
     }
 
-    pub fn hide(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn hide(&mut self, cx: &mut Context<Self>) {
         if !self.visible {
             return;
         }
         self.visible = false;
-        platform::hide(window);
+        let window = self.window;
+        if !platform::KEEPS_WINDOW {
+            self.window = None;
+            self._window_activation = None;
+        }
+        cx.defer(move |cx| platform::hide(window, cx));
         self.query.clear();
         self.cursor = 0;
         self.selected = 0;
@@ -249,7 +309,7 @@ impl Launcher {
     /// Load the sources the current query can see, if they're stale. Prefixed
     /// sources (e.g. history behind "h:") are only loaded once the prefix is
     /// typed, so opening the picker never waits on them.
-    fn ensure_sources(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn ensure_sources(&mut self, cx: &mut Context<Self>) {
         let Some(spec) = self.picker.clone() else { return };
         let (active, _) = self.active_sources();
         let session = self.session;
@@ -271,7 +331,7 @@ impl Launcher {
             }
         }
         for i in to_load {
-            self.load_source(spec.clone(), i, window, cx);
+            self.load_source(spec.clone(), i, cx);
         }
     }
 
@@ -279,15 +339,14 @@ impl Launcher {
         &self,
         spec: Rc<PickerSpec>,
         index: usize,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let lua = self.lua.clone();
         let name = spec.name.clone();
         let session = self.session;
-        cx.spawn_in(window, async move |this, cx| {
+        cx.spawn(async move |this, cx| {
             let result = lua.source(name.clone(), index).await;
-            this.update_in(cx, |this, _window, cx| {
+            this.update(cx, |this, cx| {
                 let Some(data) = this.data.get_mut(&name) else { return };
                 if index >= data.sources.len() {
                     return;
@@ -313,7 +372,7 @@ impl Launcher {
         .detach();
     }
 
-    fn run_query(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn run_query(&mut self, cx: &mut Context<Self>) {
         let Some(spec) = self.picker.clone() else { return };
         if !spec.has_query_fn {
             return;
@@ -322,9 +381,9 @@ impl Launcher {
         let seq = self.query_seq;
         let lua = self.lua.clone();
         let query = self.query.clone();
-        cx.spawn_in(window, async move |this, cx| {
+        cx.spawn(async move |this, cx| {
             let result = lua.query(spec.name.clone(), query).await;
-            this.update_in(cx, |this, _window, cx| {
+            this.update(cx, |this, cx| {
                 if this.query_seq != seq {
                     return;
                 }
@@ -481,35 +540,35 @@ impl Launcher {
         cx.notify();
     }
 
-    fn run_action(&mut self, key: String, window: &mut Window, cx: &mut Context<Self>) {
+    fn run_action(&mut self, key: String, cx: &mut Context<Self>) {
         let Some(spec) = self.picker.clone() else { return };
         let item = self.selected_item().map(|i| i.r);
         let query = self.query.clone();
         let lua = self.lua.clone();
         let session = self.session;
-        cx.spawn_in(window, async move |this, cx| {
+        cx.spawn(async move |this, cx| {
             let result = lua.action(spec.name.clone(), key, item, query).await;
-            this.update_in(cx, |this, window, cx| {
+            this.update(cx, |this, cx| {
                 if this.session != session {
                     return;
                 }
                 match result {
                     Ok(out) => {
                         if let Some((p, q)) = out.open_picker {
-                            this.open(&p, q, window, cx);
+                            this.open(&p, q, cx);
                             return;
                         }
                         if let Some(q) = out.set_query {
-                            this.set_query(q, window, cx);
+                            this.set_query(q, cx);
                         }
                         if out.refresh {
                             this.data.remove(&spec.name);
                             this.previews.clear();
                             let q = this.query.clone();
-                            this.open(&spec.name, Some(q), window, cx);
+                            this.open(&spec.name, Some(q), cx);
                         }
                         if !out.keep_open {
-                            this.hide(window, cx);
+                            this.hide(cx);
                         }
                     }
                     Err(e) => {
@@ -524,33 +583,33 @@ impl Launcher {
         .detach();
     }
 
-    fn set_query(&mut self, q: String, window: &mut Window, cx: &mut Context<Self>) {
+    fn set_query(&mut self, q: String, cx: &mut Context<Self>) {
         self.query = q;
         self.cursor = self.cursor.min(self.query.len());
         while !self.query.is_char_boundary(self.cursor) {
             self.cursor -= 1;
         }
         self.error = None;
-        self.ensure_sources(window, cx);
+        self.ensure_sources(cx);
         self.refilter(cx);
-        self.run_query(window, cx);
+        self.run_query(cx);
     }
 
     // ── keys ─────────────────────────────────────────────────────────────
 
-    fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+    fn on_key(&mut self, ev: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let Some(spec) = self.picker.clone() else { return };
         let Some(config) = self.config.clone() else { return };
         let ks = &ev.keystroke;
-        let key = ks.unparse();
+        let key = crate::lua::normalize_key(&ks.unparse());
         cx.stop_propagation();
 
         if key == "enter" || spec.action(&key).is_some() {
-            self.run_action(key, window, cx);
+            self.run_action(key, cx);
             return;
         }
         if let Some(b) = config.keys.get(&key) {
-            self.builtin(*b, window, cx);
+            self.builtin(*b, cx);
             return;
         }
 
@@ -585,7 +644,7 @@ impl Launcher {
             "alt-right" => c = word_end(&q, c),
             "home" | "cmd-left" | "ctrl-a" => c = 0,
             "end" | "cmd-right" | "ctrl-e" => c = q.len(),
-            "cmd-v" => {
+            "cmd-v" | "ctrl-v" | "shift-insert" => {
                 if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) {
                     let text = text.replace(['\n', '\r', '\t'], " ");
                     q.insert_str(c, &text);
@@ -607,34 +666,41 @@ impl Launcher {
         }
         self.cursor = c;
         if q != self.query {
-            self.set_query(q, window, cx);
+            self.set_query(q, cx);
         } else {
             cx.notify();
         }
     }
 
-    fn builtin(&mut self, b: Builtin, window: &mut Window, cx: &mut Context<Self>) {
+    fn builtin(&mut self, b: Builtin, cx: &mut Context<Self>) {
         let page = self
             .picker
             .as_ref()
             .map(|p| ((p.window.height / p.theme.row_height) as usize).saturating_sub(3).max(1))
             .unwrap_or(8);
         let n = self.rows.len();
+        let wrap = self.picker.as_ref().is_none_or(|p| p.wrap);
         match b {
-            Builtin::Down if n > 0 => self.select((self.selected + 1) % n, cx),
-            Builtin::Up if n > 0 => self.select((self.selected + n - 1) % n, cx),
+            Builtin::Down if n > 0 => {
+                let next = if wrap { (self.selected + 1) % n } else { self.selected + 1 };
+                self.select(next, cx) // select() clamps to the last row
+            }
+            Builtin::Up if n > 0 => {
+                let prev = if wrap { (self.selected + n - 1) % n } else { self.selected.saturating_sub(1) };
+                self.select(prev, cx)
+            }
             Builtin::PageDown => self.select(self.selected + page, cx),
             Builtin::PageUp => self.select(self.selected.saturating_sub(page), cx),
             Builtin::First => self.select(0, cx),
             Builtin::Last => self.select(n.saturating_sub(1), cx),
-            Builtin::Close => self.hide(window, cx),
+            Builtin::Close => self.hide(cx),
             Builtin::TogglePreview => {
                 self.preview_visible = !self.preview_visible;
                 self.request_preview(cx);
                 cx.notify();
             }
-            Builtin::ClearQuery => self.set_query(String::new(), window, cx),
-            Builtin::Reload => self.reload(window, cx),
+            Builtin::ClearQuery => self.set_query(String::new(), cx),
+            Builtin::Reload => self.reload(cx),
             _ => {}
         }
     }
@@ -701,7 +767,7 @@ impl Launcher {
             .items_center()
             .gap(px(10.))
             .px(px(theme.padding + 4.))
-            .h(px(theme.input_font_size * 3.0))
+            .h(px(input_height(theme)))
             .text_size(px(theme.input_font_size))
             .child(
                 div()
@@ -815,7 +881,7 @@ impl Launcher {
             .flex_none()
             .items_center()
             .justify_between()
-            .h(px(30.))
+            .h(px(FOOTER_HEIGHT))
             .px(px(theme.padding + 4.))
             .border_t(px(theme.border_width))
             .border_color(theme.border)
@@ -827,7 +893,47 @@ impl Launcher {
 }
 
 impl Render for Launcher {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let panel = self.render_panel(cx);
+        if !self.overlay {
+            return panel.into_any_element();
+        }
+        // Layer-shell overlay: we own the whole screen, so place the panel
+        // ourselves and treat a click anywhere else as "dismiss".
+        let cfg = self
+            .picker
+            .as_ref()
+            .map(|p| p.window.clone())
+            .unwrap_or_default();
+        let vp = window.viewport_size();
+        let (vw, vh) = (vp.width / px(1.), vp.height / px(1.));
+        let w = cfg.width.min(vw);
+        let h = cfg.height.min(vh);
+        let left = (vw - w) * cfg.x + cfg.offset_x;
+        let top = (vh - h) * cfg.y + cfg.offset_y;
+        div()
+            .id("flick-backdrop")
+            .size_full()
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.hide(cx)),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left(px(left))
+                    .top(px(top))
+                    .w(px(w))
+                    .h(px(h))
+                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(panel),
+            )
+            .into_any_element()
+    }
+}
+
+impl Launcher {
+    fn render_panel(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = self.theme();
         let spec = self.picker.clone();
 
@@ -836,10 +942,10 @@ impl Render for Launcher {
             self.rows.len(),
             cx.processor(|this, range, _window, cx| this.render_rows(range, cx)),
         )
-        .track_scroll(self.scroll.clone())
+        .track_scroll(platform::scroll_handle(&self.scroll))
         .flex_1()
         .h_full()
-        .py(px(6.));
+        .py(px(LIST_PADDING_Y));
 
         let mut body = div().flex().flex_1().min_h_0().w_full();
         if let Some(err) = &self.error {
@@ -1010,6 +1116,29 @@ fn render_row(
     )
 }
 
+/// Linux: words ("ctrl T", "alt enter"). The macOS symbols aren't in the
+/// usual Linux UI fonts and gpui-ce doesn't fall back to other fonts for them.
+#[cfg(target_os = "linux")]
+fn pretty_key(key: &str) -> SharedString {
+    let parts: Vec<&str> = key.split('-').collect();
+    let words: Vec<String> = parts
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let last = i == parts.len() - 1;
+            match *p {
+                "cmd" if !last => "super".into(),
+                "escape" => "esc".into(),
+                "backspace" => "bksp".into(),
+                other if last && other.len() == 1 => other.to_uppercase(),
+                other => other.into(),
+            }
+        })
+        .collect();
+    words.join(" ").into()
+}
+
+#[cfg(not(target_os = "linux"))]
 fn pretty_key(key: &str) -> SharedString {
     let mut out = String::new();
     let parts: Vec<&str> = key.split('-').collect();

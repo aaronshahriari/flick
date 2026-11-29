@@ -4,9 +4,13 @@
 
 local M = {}
 
+local linux = flick.os == "linux"
+
 M.opts = {
-	app = "Google Chrome",
-	profile = flick.home .. "/Library/Application Support/Google/Chrome/Default",
+	-- macOS: an app name for `open -a`. Linux: a command, run with the url.
+	app = linux and "chromium" or "Google Chrome",
+	profile = linux and (flick.home .. "/.config/chromium/Default")
+		or (flick.home .. "/Library/Application Support/Google/Chrome/Default"),
 	search = "https://duckduckgo.com/?q=%s",
 	-- Rows offered for the typed query. The bang is appended to the query and
 	-- sent through `search` (so DuckDuckGo does the redirect).
@@ -246,6 +250,9 @@ local function open(url, how)
 end
 
 local function close_active_tab()
+	if linux then
+		return -- no AppleScript; the new url just opens in a new tab
+	end
 	flick.osascript(([[
     tell application "%s"
       if (count of windows) > 0 then close active tab of front window
@@ -265,7 +272,9 @@ M.actions = {
 					("http://127.0.0.1:%d/json/activate/%s"):format(o.debug_port, item.tab_id),
 					{ timeout = 0.3 }
 				)
-				flick.osascript(('tell application "%s" to activate'):format(o.app))
+				if not linux then
+					flick.osascript(('tell application "%s" to activate'):format(o.app))
+				end
 				return
 			end
 			open(url, { app_mode = item and item.kind == "bookmark" and o.app_mode[item.title] })

@@ -12,6 +12,7 @@ use std::time::Duration;
 pub fn install(lua: &Lua, config_dir: &Path) -> LuaResult<()> {
     let flick = lua.create_table()?;
 
+    flick.set("os", std::env::consts::OS)?; // "macos" | "linux"
     flick.set("home", paths::home().to_string_lossy().to_string())?;
     flick.set("config_dir", config_dir.to_string_lossy().to_string())?;
     flick.set("cache_dir", paths::cache_dir().to_string_lossy().to_string())?;
@@ -33,26 +34,7 @@ pub fn install(lua: &Lua, config_dir: &Path) -> LuaResult<()> {
     flick.set(
         "open",
         lua.create_function(|_, (target, opts): (String, Option<Table>)| {
-            let mut cmd = Command::new("/usr/bin/open");
-            if let Some(opts) = &opts {
-                if opts.get::<Option<bool>>("background")?.unwrap_or(false) {
-                    cmd.arg("-g");
-                }
-                if opts.get::<Option<bool>>("new")?.unwrap_or(false) {
-                    cmd.arg("-n");
-                }
-                if let Some(app) = opts.get::<Option<String>>("app")? {
-                    cmd.arg("-a").arg(app);
-                }
-            }
-            if !target.is_empty() {
-                cmd.arg(&target);
-            }
-            if let Some(args) = opts.as_ref().map(|o| o.get::<Option<Vec<String>>>("args")) {
-                if let Some(args) = args? {
-                    cmd.arg("--args").args(args);
-                }
-            }
+            let cmd = open_command(&target, opts.as_ref())?;
             spawn_detached(cmd).map_err(mlua::Error::external)
         })?,
     )?;
@@ -94,6 +76,9 @@ pub fn install(lua: &Lua, config_dir: &Path) -> LuaResult<()> {
     flick.set(
         "osascript",
         lua.create_function(|lua, (src, lang): (String, Option<String>)| {
+            if !cfg!(target_os = "macos") {
+                return Err(mlua::Error::external("flick.osascript is macOS-only"));
+            }
             let mut cmd = Command::new("/usr/bin/osascript");
             if let Some(lang) = lang {
                 cmd.arg("-l").arg(lang);
@@ -114,13 +99,21 @@ pub fn install(lua: &Lua, config_dir: &Path) -> LuaResult<()> {
     flick.set(
         "notify",
         lua.create_function(|_, (title, body): (String, Option<String>)| {
-            let script = format!(
-                "display notification {} with title {}",
-                applescript_str(body.as_deref().unwrap_or("")),
-                applescript_str(&title)
-            );
-            let mut cmd = Command::new("/usr/bin/osascript");
-            cmd.arg("-e").arg(script);
+            let body = body.unwrap_or_default();
+            let cmd = if cfg!(target_os = "macos") {
+                let script = format!(
+                    "display notification {} with title {}",
+                    applescript_str(&body),
+                    applescript_str(&title)
+                );
+                let mut cmd = Command::new("/usr/bin/osascript");
+                cmd.arg("-e").arg(script);
+                cmd
+            } else {
+                let mut cmd = Command::new("notify-send");
+                cmd.arg("--app-name=flick").arg(&title).arg(&body);
+                cmd
+            };
             spawn_detached(cmd).map_err(mlua::Error::external)?;
             Ok(())
         })?,
@@ -282,12 +275,12 @@ pub fn install(lua: &Lua, config_dir: &Path) -> LuaResult<()> {
     )?;
     flick.set("http", http)?;
 
-    // ── clipboard (pbcopy/pbpaste for now) ───────────────────────────────
+    // ── clipboard (pbcopy/pbpaste, wl-copy/wl-paste, xclip) ─────────────
     let clipboard = lua.create_table()?;
     clipboard.set(
         "set",
         lua.create_function(|_, text: mlua::String| {
-            let mut child = Command::new("/usr/bin/pbcopy")
+            let mut child = clipboard_command(true)
                 .stdin(Stdio::piped())
                 .spawn()
                 .map_err(mlua::Error::external)?;
@@ -301,7 +294,7 @@ pub fn install(lua: &Lua, config_dir: &Path) -> LuaResult<()> {
     clipboard.set(
         "get",
         lua.create_function(|lua, ()| {
-            let out = Command::new("/usr/bin/pbpaste")
+            let out = clipboard_command(false)
                 .output()
                 .map_err(mlua::Error::external)?;
             lua.create_string(&out.stdout)
@@ -311,6 +304,72 @@ pub fn install(lua: &Lua, config_dir: &Path) -> LuaResult<()> {
 
     lua.globals().set("flick", flick)?;
     Ok(())
+}
+
+/// `flick.open(target, {app=, new=, background=, args={}})`. macOS goes
+/// through `/usr/bin/open`. On Linux, `app` is a command to run with the
+/// target (and `args`) as arguments; otherwise `xdg-open` picks the handler.
+fn open_command(target: &str, opts: Option<&Table>) -> LuaResult<Command> {
+    let app = match opts {
+        Some(o) => o.get::<Option<String>>("app")?,
+        None => None,
+    };
+    let args = match opts {
+        Some(o) => o.get::<Option<Vec<String>>>("args")?.unwrap_or_default(),
+        None => vec![],
+    };
+    if cfg!(target_os = "macos") {
+        let mut cmd = Command::new("/usr/bin/open");
+        if let Some(opts) = opts {
+            if opts.get::<Option<bool>>("background")?.unwrap_or(false) {
+                cmd.arg("-g");
+            }
+            if opts.get::<Option<bool>>("new")?.unwrap_or(false) {
+                cmd.arg("-n");
+            }
+        }
+        if let Some(app) = app {
+            cmd.arg("-a").arg(app);
+        }
+        if !target.is_empty() {
+            cmd.arg(target);
+        }
+        if !args.is_empty() {
+            cmd.arg("--args").args(args);
+        }
+        return Ok(cmd);
+    }
+    let mut cmd = match app {
+        Some(app) => {
+            let mut cmd = Command::new(app);
+            cmd.args(args);
+            cmd
+        }
+        None => Command::new("xdg-open"),
+    };
+    if !target.is_empty() {
+        cmd.arg(target);
+    }
+    Ok(cmd)
+}
+
+fn clipboard_command(copy: bool) -> Command {
+    if cfg!(target_os = "macos") {
+        return Command::new(if copy { "/usr/bin/pbcopy" } else { "/usr/bin/pbpaste" });
+    }
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        let mut cmd = Command::new(if copy { "wl-copy" } else { "wl-paste" });
+        if !copy {
+            cmd.arg("--no-newline");
+        }
+        return cmd;
+    }
+    let mut cmd = Command::new("xclip");
+    cmd.args(["-selection", "clipboard"]);
+    if !copy {
+        cmd.arg("-o");
+    }
+    cmd
 }
 
 pub fn expand(p: &str) -> PathBuf {

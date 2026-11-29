@@ -507,6 +507,7 @@ fn read_config(lua: &Lua) -> anyhow::Result<Config> {
     }
 
     let footer = setup.get::<Option<bool>>("footer")?.unwrap_or(true);
+    let wrap = setup.get::<Option<bool>>("wrap")?.unwrap_or(true);
 
     let mut hotkeys = vec![];
     let binds: Table = flick.get("_binds")?;
@@ -532,6 +533,7 @@ fn read_config(lua: &Lua) -> anyhow::Result<Config> {
         };
         let mut spec = parse_picker(&name, &t, &theme, &window, &preview, footer)
             .map_err(|e| anyhow::anyhow!("picker {name:?}: {e}"))?;
+        spec.wrap = t.get::<Option<bool>>("wrap")?.unwrap_or(wrap);
         let mut hotkey: Option<String> = t.get("hotkey")?;
         if let Some(ov) = &ov {
             apply_overrides(&mut spec, ov)
@@ -542,6 +544,10 @@ fn read_config(lua: &Lua) -> anyhow::Result<Config> {
         }
         if let Some(hk) = hotkey {
             hotkeys.push((hk, name.clone()));
+        }
+        // Theme and footer are final now, so we know how tall n rows are.
+        if let Some(n) = spec.window.max_rows {
+            spec.window.height = crate::ui::height_for_rows(&spec.theme, spec.footer, n);
         }
         pickers.push(spec);
     }
@@ -616,10 +622,11 @@ fn parse_picker(
         theme: parse_theme(t.get("theme")?, theme)?,
         preview: parse_preview(t.get("preview_window")?, preview)?,
         footer: t.get::<Option<bool>>("footer")?.unwrap_or(footer),
+        wrap: true,
     })
 }
 
-/// `pickers = { web = {...} }` entry: preview, footer, window, theme, prompt,
+/// `pickers = { web = {...} }` entry: preview, footer, wrap, window, theme, prompt,
 /// placeholder (hotkey is handled by the caller).
 fn apply_overrides(spec: &mut PickerSpec, ov: &Table) -> anyhow::Result<()> {
     spec.preview = parse_preview(ov.get("preview")?, &spec.preview)?;
@@ -627,6 +634,9 @@ fn apply_overrides(spec: &mut PickerSpec, ov: &Table) -> anyhow::Result<()> {
     spec.theme = parse_theme(ov.get("theme")?, &spec.theme)?;
     if let Some(f) = ov.get::<Option<bool>>("footer")? {
         spec.footer = f;
+    }
+    if let Some(w) = ov.get::<Option<bool>>("wrap")? {
+        spec.wrap = w;
     }
     if let Some(p) = ov.get::<Option<String>>("prompt")? {
         spec.prompt = p;
@@ -673,18 +683,20 @@ pub fn normalize_key(k: &str) -> String {
         .iter()
         .map(|m| match *m {
             "option" | "opt" | "meta" => "alt",
-            "command" | "super" | "cmd" => "cmd",
+            // One name for the platform key: Cmd on macOS, Super on Linux.
+            "command" | "super" | "cmd" | "win" => "cmd",
             "control" | "ctl" => "ctrl",
             m => m,
         })
         .collect();
-    // GPUI's unparse order: ctrl, alt, shift, cmd (then fn).
+    // GPUI's unparse order: fn, ctrl, alt, cmd, shift.
     let rank = |m: &str| match m {
-        "ctrl" => 0,
-        "alt" => 1,
-        "shift" => 2,
+        "fn" => 0,
+        "ctrl" => 1,
+        "alt" => 2,
         "cmd" => 3,
-        _ => 4,
+        "shift" => 4,
+        _ => 5,
     };
     mods.sort_by_key(|m| rank(m));
     mods.dedup();
@@ -754,6 +766,11 @@ fn parse_window(t: Option<Table>, base: &WindowCfg) -> anyhow::Result<WindowCfg>
     }
     if let Some(v) = num(&t, "height")? {
         w.height = v;
+        // A height set here beats a max_rows inherited from further out.
+        w.max_rows = None;
+    }
+    if let Some(v) = t.get::<Option<u32>>("max_rows")? {
+        w.max_rows = Some(v.max(1));
     }
     match t.get::<Value>("position")? {
         Value::Nil => {}

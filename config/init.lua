@@ -10,7 +10,9 @@ flick.setup({
 
 	window = {
 		width = 980,
-		height = 560,
+		-- Fit the height to this many result rows (the rest scroll). Or set a
+		-- fixed `height = 560` instead; a picker's own height/max_rows wins.
+		max_rows = 5,
 		-- "center" | "top" | "bottom" | "top-left" ... or { x = 0.5, y = 0.25 },
 		-- fractions of the free space (0 = left/top edge, 1 = right/bottom).
 		position = "top",
@@ -32,9 +34,10 @@ flick.setup({
 	},
 
 	footer = true, -- key-hint bar at the bottom
+	wrap = false, -- down on the last row stays there (true: jumps to the top)
 
 	-- Per-picker overrides. Anything here wins over the globals above.
-	-- Keys: hotkey, preview, footer, window, theme, prompt, placeholder.
+	-- Keys: hotkey, preview, footer, wrap, window, theme, prompt, placeholder.
 	pickers = {
 		web = {
 			hotkey = "hyper+g",

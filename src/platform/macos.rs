@@ -5,14 +5,84 @@
 //! exactly the Spotlight/Raycast behaviour: it takes keyboard focus without
 //! stealing activation from the app you were in.
 
+use super::ShowRequest;
 use crate::config::{ScreenSel, WindowCfg};
+use crate::ui::Launcher;
 use cocoa::base::{NO, YES, id, nil};
+use gpui::{
+    AnyWindowHandle, App, AppContext, Application, Bounds, Entity, UniformListScrollHandle,
+    WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, px, size,
+};
 use cocoa::foundation::{NSPoint, NSRect, NSSize};
 use objc::{class, msg_send, sel, sel_impl};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
+/// One panel for the app's lifetime, ordered in and out.
+pub const KEEPS_WINDOW: bool = true;
+
+pub fn application() -> Application {
+    Application::new()
+}
+
+/// Become a menu-bar-less agent and create the (hidden) panel up front.
+pub fn init(launcher: &Entity<Launcher>, cx: &mut App) {
+    set_accessory_policy();
+    let bounds = Bounds::centered(None, size(px(760.), px(460.)), cx);
+    let root = launcher.clone();
+    cx.open_window(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: None,
+            focus: false,
+            show: false,
+            kind: WindowKind::PopUp,
+            is_movable: false,
+            is_resizable: false,
+            is_minimizable: false,
+            window_background: WindowBackgroundAppearance::Blurred,
+            app_id: Some("flick".into()),
+            ..Default::default()
+        },
+        move |window, cx| {
+            root.update(cx, |this, cx| this.attach(window, false, cx));
+            root.clone()
+        },
+    )
+    .expect("open window");
+}
+
+/// Size and place the panel per the picker's config, then bring it up with
+/// keyboard focus.
+pub fn show(launcher: &Entity<Launcher>, req: ShowRequest, cx: &mut App) {
+    let (visible, handle, focus) = {
+        let l = launcher.read(cx);
+        (l.is_visible(), l.window(), l.focus_handle())
+    };
+    let (true, Some(handle)) = (visible, handle) else { return };
+    handle
+        .update(cx, |_, window, _cx| {
+            window.set_background_appearance(if req.blur {
+                WindowBackgroundAppearance::Blurred
+            } else {
+                WindowBackgroundAppearance::Transparent
+            });
+            show_panel(window, &req.window);
+            window.focus(&focus);
+        })
+        .ok();
+}
+
+pub fn hide(handle: Option<AnyWindowHandle>, cx: &mut App) {
+    let Some(handle) = handle else { return };
+    handle.update(cx, |_, window, _| hide_panel(window)).ok();
+}
+
+pub fn scroll_handle(h: &UniformListScrollHandle) -> UniformListScrollHandle {
+    h.clone()
+}
+
 /// No Dock icon, no menu bar, no Cmd-Tab entry.
-pub fn set_accessory_policy() {
+fn set_accessory_policy() {
     unsafe {
         let app: id = msg_send![class!(NSApplication), sharedApplication];
         // NSApplicationActivationPolicyAccessory
@@ -73,8 +143,7 @@ fn frame_for(cfg: &WindowCfg) -> Option<NSRect> {
     Some(NSRect::new(NSPoint::new(x, top - h), NSSize::new(w, h)))
 }
 
-/// Size and place the panel per `cfg`, then bring it up with keyboard focus.
-pub fn show(window: &gpui::Window, cfg: &WindowCfg) {
+fn show_panel(window: &gpui::Window, cfg: &WindowCfg) {
     let Some(w) = ns_window(window) else { return };
     unsafe {
         if let Some(frame) = frame_for(cfg) {
@@ -84,37 +153,19 @@ pub fn show(window: &gpui::Window, cfg: &WindowCfg) {
     }
 }
 
-pub fn hide(window: &gpui::Window) {
+fn hide_panel(window: &gpui::Window) {
     let Some(w) = ns_window(window) else { return };
     unsafe {
         let _: () = msg_send![w, orderOut: nil];
     }
 }
 
-/// Make sure GUI-launched processes (launchd gives us a bare PATH) can still
-/// find Homebrew and ~/.local/bin tools that Lua configs shell out to.
-pub fn fix_path() {
-    let home = crate::paths::home();
-    let mut parts: Vec<String> = std::env::var("PATH")
-        .unwrap_or_default()
-        .split(':')
-        .filter(|s| !s.is_empty())
-        .map(String::from)
-        .collect();
-    for extra in [
-        home.join(".local/bin").to_string_lossy().to_string(),
-        "/opt/homebrew/bin".to_string(),
-        "/opt/homebrew/sbin".to_string(),
-        "/usr/local/bin".to_string(),
-        "/usr/bin".to_string(),
-        "/bin".to_string(),
-        "/usr/sbin".to_string(),
-        "/sbin".to_string(),
-    ] {
-        if !parts.contains(&extra) {
-            parts.push(extra);
-        }
-    }
-    // SAFETY: called once at startup before any other threads exist.
-    unsafe { std::env::set_var("PATH", parts.join(":")) };
+/// Update the launcher from an async task. gpui 0.2's `AsyncApp` returns a
+/// `Result` (the app may be gone); gpui-ce's doesn't.
+pub fn update_launcher<R>(
+    launcher: &Entity<Launcher>,
+    cx: &mut gpui::AsyncApp,
+    f: impl FnOnce(&mut Launcher, &mut gpui::Context<Launcher>) -> R,
+) -> Option<R> {
+    launcher.update(cx, f).ok()
 }
