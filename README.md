@@ -21,7 +21,7 @@ curl -fsSL \
   | sh
 ```
 
-It downloads the release binary for your machine: macOS or Linux, arm64 or x86_64. Options go after `sh -s --`:
+It downloads the release for your machine: macOS or Linux, arm64 or x86_64. On macOS that's a signed, notarized `Flick.app` in `/Applications`, with `~/.local/bin/flick` linked to it; its login items show up under System Settings → Login Items (`flick service on|off|status`). Options go after `sh -s --`:
 
 | | |
 |---|---|
