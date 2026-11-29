@@ -1019,30 +1019,36 @@ impl Launcher {
             .and_then(|p| self.data.get(&p.name))
             .is_some_and(|d| d.loading.iter().any(|l| *l));
         // Bar: a line before `after`. Block and underline: drawn on the
-        // first character of `after`, or on a space at the end.
+        // first character of `after`. With no visible character there (the
+        // end of the text, or a space, which lays out at zero width alone in
+        // a div), a fixed letter-wide cell instead.
         let (before, after) = self.query.split_at(self.cursor);
-        let (under, after) = match theme.cursor {
-            CursorStyle::Bar => (String::new(), after),
-            _ => match after.chars().next() {
-                Some(c) => (c.to_string(), &after[c.len_utf8()..]),
-                None => (" ".to_string(), after),
-            },
+        let (under, after) = match (theme.cursor, after.chars().next()) {
+            (CursorStyle::Bar, _) => (None, after),
+            (_, Some(c)) => {
+                let rest = &after[c.len_utf8()..];
+                (Some(c).filter(|c| !c.is_whitespace()), rest)
+            }
+            (_, None) => (None, after),
         };
-        let under = under.replace(' ', "\u{00a0}");
-        let cursor = match theme.cursor {
-            CursorStyle::Bar => div()
-                .w(px(2.))
-                .h(px(theme.input_font_size * 1.25))
-                .bg(theme.accent)
-                .rounded(px(1.)),
-            CursorStyle::Block => div()
+        let cell_h = theme.input_font_size * 1.25;
+        let cell_w = theme.input_font_size * 0.6;
+        let cursor = match (theme.cursor, under) {
+            (CursorStyle::Bar, _) => div().w(px(2.)).h(px(cell_h)).bg(theme.accent).rounded(px(1.)),
+            (CursorStyle::Block, Some(c)) => div()
                 .bg(theme.accent)
                 .text_color(theme.background)
-                .child(under),
-            CursorStyle::Underline => div()
+                .child(c.to_string()),
+            (CursorStyle::Block, None) => div().w(px(cell_w)).h(px(cell_h)).bg(theme.accent),
+            (CursorStyle::Underline, Some(c)) => div()
                 .border_b(px(2.))
                 .border_color(theme.accent)
-                .child(under),
+                .child(c.to_string()),
+            (CursorStyle::Underline, None) => div()
+                .w(px(cell_w))
+                .h(px(cell_h))
+                .border_b(px(2.))
+                .border_color(theme.accent),
         };
 
         let text = if self.query.is_empty() {
@@ -1725,17 +1731,28 @@ fn word_end(s: &str, i: usize) -> usize {
         .unwrap_or(s.len())
 }
 
+/// A figure space: as wide as a digit. Shown at the cursor where there is no
+/// visible character (a line end, an empty box) or only a space, so a block
+/// or underline cursor has a letter's width to cover.
+const CURSOR_CELL: char = '\u{2007}';
+
 /// Display-only cursor padding and tab replacement. Keep byte offsets intact
 /// before the cursor so UTF-8 text and the submitted input are not modified.
+/// Returns the text and the byte length of what is under the cursor.
 fn compose_display(input: &str, cursor: usize, placeholder: &str) -> (String, usize) {
+    let cell = CURSOR_CELL.len_utf8();
     if input.is_empty() {
-        return (format!(" {placeholder}"), 1);
+        return (format!("{CURSOR_CELL}{placeholder}"), cell);
     }
     let mut text = input.replace('\t', " ");
     let under = match input[cursor..].chars().next() {
         None | Some('\n') => {
-            text.insert(cursor, ' ');
-            1
+            text.insert(cursor, CURSOR_CELL);
+            cell
+        }
+        Some(' ' | '\t') => {
+            text.replace_range(cursor..cursor + 1, CURSOR_CELL.encode_utf8(&mut [0; 4]));
+            cell
         }
         Some(ch) => ch.len_utf8(),
     };
@@ -1819,13 +1836,18 @@ mod tests {
     fn compose_display_preserves_input_and_cursor_bytes() {
         let s = "é\t界\n\nlast\n";
         let at = "é\t界".len();
+        let cell = CURSOR_CELL.len_utf8();
         let (display, under) = compose_display(s, at, "");
-        assert_eq!(display, "é 界 \n\nlast\n");
-        assert_eq!(under, 1);
+        assert_eq!(display, "é 界\u{2007}\n\nlast\n");
+        assert_eq!(under, cell);
         assert_eq!(&display[..at], "é 界");
         assert_eq!(compose_display(s, 0, "").1, 'é'.len_utf8());
-        assert_eq!(compose_display(s, s.len(), "").0, "é 界\n\nlast\n ");
-        assert_eq!(compose_display("", 0, "Reply…"), (" Reply…".into(), 1));
+        assert_eq!(compose_display(s, s.len(), "").0, "é 界\n\nlast\n\u{2007}");
+        assert_eq!(compose_display("", 0, "Reply…"), ("\u{2007}Reply…".into(), cell));
+        // A space or tab under the cursor widens to a cell; the rest stays put.
+        let (display, under) = compose_display("a b\tc", 1, "");
+        assert_eq!((display.as_str(), under), ("a\u{2007}b c", cell));
+        assert_eq!(compose_display("a b\tc", 3, "").0, "a b\u{2007}c");
         assert_eq!(s, "é\t界\n\nlast\n");
     }
 
