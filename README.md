@@ -21,7 +21,13 @@ curl -fsSL \
   | sh
 ```
 
-It downloads the release binary for your machine: macOS arm64 or x86_64, Linux x86_64. `--agent` starts it at login. `--source` builds with cargo instead, and so does `./install.sh` from a checkout. While the repo is private, `gh auth login` first and run `gh api repos/aaronshahriari/flick/contents/install.sh -H 'Accept: application/vnd.github.raw' | sh`.
+It downloads the release binary for your machine: macOS or Linux, arm64 or x86_64. Options go after `sh -s --`:
+
+| | |
+|---|---|
+| `--service` | start flick at login |
+| `--agents` | set up the agent picker (see Agents) |
+| `--source` | build with cargo instead. `./install.sh` from a checkout always does |
 
 A release is a `v*` tag: `git tag v0.2.0 && git push --tags`. CI builds every target and publishes them.
 
@@ -215,6 +221,8 @@ On Linux those call `xdg-open`, `wl-copy` / `wl-paste` (or `xclip`), and `notify
 ## Agents
 
 Reply to coding agents running in [Rex](https://www.superlogical.com/rex/docs/installation) from a popup. When an agent finishes or asks something, flick opens with its last reply. Type, Enter, and it lands in the agent's terminal as one message.
+
+`install.sh --agents` does the local setup: the pi hook, a watcher for this machine's Rex server, and `lua/agent.lua`. By hand:
 
 ```sh
 flick agent install pi              # this machine

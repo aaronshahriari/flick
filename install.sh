@@ -2,17 +2,19 @@
 # flick installer. Same script on macOS and Linux.
 #
 #   curl -fsSL https://raw.githubusercontent.com/aaronshahriari/flick/master/install.sh | sh
-#   curl -fsSL https://raw.githubusercontent.com/aaronshahriari/flick/master/install.sh | sh -s -- --agent
-#   ./install.sh [--agent]
+#   curl -fsSL https://raw.githubusercontent.com/aaronshahriari/flick/master/install.sh | sh -s -- --service --agents
+#   ./install.sh [--service] [--agents] [--source]
 #
 # Piped, it downloads the release binary for this machine (`gh` when you are
 # logged in, else curl). From a checkout, or with --source, it builds with
 # cargo. Installs ~/.local/bin/flick. Writes $XDG_CONFIG_HOME/flick, or
 # ~/.config/flick, if that path does not already exist.
 #
-#   --agent     also install the login service
+#   --service   start the flick daemon at login
 #               macOS: ~/Library/LaunchAgents/com.flick.daemon.plist
 #               Linux: $XDG_CONFIG_HOME/systemd/user/flick.service
+#   --agents    set up the agent picker: the pi hook, a login service that
+#               watches this machine's Rex server, and lua/agent.lua
 #   --source    build from source even when piped
 #
 # FLICK_GH       owner/repo for releases (default: aaronshahriari/flick)
@@ -28,22 +30,29 @@ REF="${FLICK_REF:-master}"
 
 usage() {
   cat <<'EOF'
-usage: install.sh [--agent] [--source]
+usage: install.sh [--service] [--agents] [--source]
 
   installs ~/.local/bin/flick (a release binary when piped, else built from
   source) and writes a default config to $XDG_CONFIG_HOME/flick or
   ~/.config/flick if you don't have one.
 
-  --agent    start at login (LaunchAgent on macOS, systemd user service on Linux)
+  --service  start flick at login (LaunchAgent on macOS, systemd user service on Linux)
+  --agents   set up the agent picker: pi hook, Rex watcher at login, lua/agent.lua
   --source   build with cargo instead of downloading a release
 EOF
 }
 
-agent=0
+service=0
+agents=0
 source_build=0
 for arg in "$@"; do
   case $arg in
-    --agent) agent=1 ;;
+    --service) service=1 ;;
+    --agents) agents=1 ;;
+    --agent)
+      echo "flick: --agent is now --service (start at login). --agents sets up the agent picker." >&2
+      exit 1
+      ;;
     --source) source_build=1 ;;
     -h|--help) usage; exit 0 ;;
     *)
@@ -76,6 +85,7 @@ target() {
     Darwin/arm64) echo aarch64-apple-darwin ;;
     Darwin/x86_64) echo x86_64-apple-darwin ;;
     Linux/x86_64) echo x86_64-unknown-linux-gnu ;;
+    Linux/aarch64|Linux/arm64) echo aarch64-unknown-linux-gnu ;;
     *) return 1 ;;
   esac
 }
@@ -159,7 +169,6 @@ build_from_source() {
 if piped && [ "$source_build" -eq 0 ]; then
   if ! download; then
     echo "flick: no release binary to download; building from source" >&2
-    echo "  (a private repo needs \`gh auth login\` first)" >&2
     build_from_source
   fi
 else
@@ -187,9 +196,11 @@ if [ -n "${XDG_CONFIG_HOME:-}" ]; then
 else
   config_dir="$HOME/.config/flick"
 fi
+config_new=0
 if [ -e "$config_dir" ] || [ -L "$config_dir" ]; then
   printf '%-8s %s (kept)\n' config "$config_dir"
 else
+  config_new=1
   mkdir -p "$(dirname "$config_dir")"
   cp -R "$src/config" "$config_dir"
   printf '%-8s %s\n' config "$config_dir"
@@ -198,10 +209,10 @@ fi
 case "$(uname -s)" in
   Darwin)
     uid=$(id -u)
-    agents="$HOME/Library/LaunchAgents"
-    plist="$agents/com.flick.daemon.plist"
-    if [ "$agent" -eq 1 ]; then
-      mkdir -p "$agents" "$HOME/.cache/flick"
+    launch_agents="$HOME/Library/LaunchAgents"
+    plist="$launch_agents/com.flick.daemon.plist"
+    if [ "$service" -eq 1 ]; then
+      mkdir -p "$launch_agents" "$HOME/.cache/flick"
       launchctl bootout "gui/$uid/com.flick.daemon" >/dev/null 2>&1 || true
       cat > "$plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -245,10 +256,10 @@ EOF
     unit_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
     unit="$unit_dir/flick.service"
     if ! command -v systemctl >/dev/null 2>&1; then
-      if [ "$agent" -eq 1 ]; then
+      if [ "$service" -eq 1 ]; then
         echo "flick: systemctl not found; skipped login service" >&2
       fi
-    elif [ "$agent" -eq 1 ]; then
+    elif [ "$service" -eq 1 ]; then
       mkdir -p "$unit_dir"
       cat > "$unit" <<EOF
 [Unit]
@@ -279,11 +290,38 @@ EOF
     fi
     ;;
   *)
-    if [ "$agent" -eq 1 ]; then
+    if [ "$service" -eq 1 ]; then
       echo "flick: no login service for $(uname -s)" >&2
     fi
     ;;
 esac
+
+# The agent picker. Adds files; never edits a config you already have.
+if [ "$agents" -eq 1 ]; then
+  if [ ! -e "$config_dir/lua/agent.lua" ]; then
+    mkdir -p "$config_dir/lua"
+    cp "$src/config/lua/agent.lua" "$config_dir/lua/agent.lua"
+    printf '%-8s %s\n' picker "$config_dir/lua/agent.lua"
+  fi
+  if ! grep -q 'require("agent")' "$config_dir/init.lua" 2>/dev/null; then
+    if [ "$config_new" -eq 1 ]; then
+      printf '\nrequire("agent").setup()\n' >> "$config_dir/init.lua"
+    else
+      printf '%-8s %s\n' todo "add require(\"agent\").setup() to $config_dir/init.lua"
+    fi
+  fi
+  if command -v pi >/dev/null 2>&1 || [ -d "$HOME/.pi" ]; then
+    "$bin" agent install pi >/dev/null
+    printf '%-8s %s\n' "pi hook" "$HOME/.pi/agent/extensions/flick.ts"
+  else
+    printf '%-8s %s\n' "pi hook" "skipped (no pi). later: flick agent install pi"
+  fi
+  if "$bin" agent service local >/dev/null; then
+    printf '%-8s %s\n' watcher "this machine's Rex server"
+  else
+    printf '%-8s %s\n' watcher "not started. from a Rex terminal: flick agent service local"
+  fi
+fi
 
 case ":${PATH:-}:" in
   *":$HOME/.local/bin:"*) ;;
