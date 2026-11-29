@@ -61,6 +61,8 @@ pub struct Preview {
 pub struct Header {
     pub title: String,
     pub subtitle: Option<String>,
+    /// A short tag on the right, drawn like a row's badge.
+    pub badge: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]

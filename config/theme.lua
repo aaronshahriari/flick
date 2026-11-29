@@ -26,4 +26,5 @@ return {
 	border_width = 1,
 	padding = 12,
 	blur = true,
+	cursor = "bar", -- "bar" | "block" | "underline"
 }

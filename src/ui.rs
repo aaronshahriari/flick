@@ -2,7 +2,7 @@
 //! optional preview pane and a footer of action hints. All behaviour comes
 //! from the Lua config; this file only knows how to draw and route keys.
 
-use crate::config::{Builtin, Config, PanePosition, PickerSpec, Refresh, SubtitleMode, Theme};
+use crate::config::{CursorStyle, Builtin, Config, PanePosition, PickerSpec, Refresh, SubtitleMode, Theme};
 use crate::ipc::Command;
 use crate::lua::LuaHandle;
 use crate::markdown::{self, text_run};
@@ -1018,16 +1018,38 @@ impl Launcher {
         let loading = spec
             .and_then(|p| self.data.get(&p.name))
             .is_some_and(|d| d.loading.iter().any(|l| *l));
-        let cursor = div()
-            .w(px(2.))
-            .h(px(theme.input_font_size * 1.25))
-            .bg(theme.accent)
-            .rounded(px(1.));
+        // Bar: a line before `after`. Block and underline: drawn on the
+        // first character of `after`, or on a space at the end.
+        let (before, after) = self.query.split_at(self.cursor);
+        let (under, after) = match theme.cursor {
+            CursorStyle::Bar => (String::new(), after),
+            _ => match after.chars().next() {
+                Some(c) => (c.to_string(), &after[c.len_utf8()..]),
+                None => (" ".to_string(), after),
+            },
+        };
+        let under = under.replace(' ', "\u{00a0}");
+        let cursor = match theme.cursor {
+            CursorStyle::Bar => div()
+                .w(px(2.))
+                .h(px(theme.input_font_size * 1.25))
+                .bg(theme.accent)
+                .rounded(px(1.)),
+            CursorStyle::Block => div()
+                .bg(theme.accent)
+                .text_color(theme.background)
+                .child(under),
+            CursorStyle::Underline => div()
+                .border_b(px(2.))
+                .border_color(theme.accent)
+                .child(under),
+        };
 
         let text = if self.query.is_empty() {
             div()
                 .flex()
                 .items_center()
+                .whitespace_nowrap()
                 .child(cursor)
                 .child(
                     div()
@@ -1035,7 +1057,6 @@ impl Launcher {
                         .child(spec.map(|p| p.placeholder.clone()).unwrap_or_default()),
                 )
         } else {
-            let (before, after) = self.query.split_at(self.cursor);
             div()
                 .flex()
                 .items_center()
@@ -1083,21 +1104,34 @@ impl Launcher {
     fn render_compose(&self, theme: &Theme, spec: &PickerSpec, cx: &Context<Self>) -> impl IntoElement {
         let lh = compose_line(theme);
         let font = gpui::font(theme.font.clone());
-        let plain = |len: usize, color| text_run(len, font.clone(), color, None);
-        let block = |len: usize| text_run(len, font.clone(), theme.background, Some(theme.accent));
+        // The display text keeps a character at the cursor (a space at a line
+        // end), so the layout has a position to draw the caret bar at.
         let (text, under) = compose_display(&self.query, self.cursor, &spec.placeholder);
         let at = self.cursor;
-        let mut runs = Vec::new();
-        if at > 0 {
-            runs.push(plain(at, theme.foreground));
-        }
-        runs.push(block(under));
-        let after = text.len() - at - under;
-        if after > 0 {
-            let color = if self.query.is_empty() { theme.muted } else { theme.foreground };
-            runs.push(plain(after, color));
-        }
+        let color = if self.query.is_empty() { theme.muted } else { theme.foreground };
+        let style = theme.cursor;
+        let runs = if style == CursorStyle::Block {
+            // The character under the cursor, inverted. Text runs wrap with
+            // the line, so no measuring.
+            let mut runs = Vec::new();
+            if at > 0 {
+                runs.push(text_run(at, font.clone(), color, None));
+            }
+            runs.push(text_run(under, font.clone(), theme.background, Some(theme.accent)));
+            let rest = text.len() - at - under;
+            if rest > 0 {
+                runs.push(text_run(rest, font, color, None));
+            }
+            runs
+        } else {
+            vec![text_run(text.len(), font, color, None)]
+        };
         let text = StyledText::new(text).with_runs(runs);
+        // Bar: 2px wide, centred on the line, like the filter box.
+        // Underline: 2px under the character at the cursor.
+        let caret_color = theme.accent;
+        let caret_h = (theme.font_size * 1.25).min(lh);
+        let char_w = theme.font_size * 0.6;
         let layout = text.layout().clone();
         let scroll = self.compose_scroll.clone();
         let reveal = self.compose_reveal.clone();
@@ -1116,11 +1150,35 @@ impl Launcher {
                 // Flex keeps StyledText as a measured element rather than
                 // folding it into gpui-ce's parent-owned inline fragments.
                 div().relative().w_full().flex().flex_col().child(text).child(
-                    canvas(|_, _, _| (), move |_, _, _, cx| {
+                    canvas(|_, _, _| (), move |_, _, window, cx| {
+                        let Some(caret) = layout.position_for_index(at) else { return };
+                        let quad = match style {
+                            CursorStyle::Block => None,
+                            CursorStyle::Bar => Some(gpui::Bounds::new(
+                                point(caret.x, caret.y + px((lh - caret_h) / 2.)),
+                                gpui::size(px(2.), px(caret_h)),
+                            )),
+                            CursorStyle::Underline => {
+                                // The next character's x, when it's on the same row.
+                                let w = layout
+                                    .position_for_index(at + under)
+                                    .filter(|next| next.y == caret.y && next.x > caret.x)
+                                    .map(|next| (next.x - caret.x) / px(1.))
+                                    .unwrap_or(char_w);
+                                Some(gpui::Bounds::new(
+                                    point(caret.x, caret.y + px((lh + caret_h) / 2.) - px(2.)),
+                                    gpui::size(px(w), px(2.)),
+                                ))
+                            }
+                        };
+                        if let Some(bounds) = quad {
+                            // gpui-ce prefers PaintQuad::new; gpui 0.2 (macOS) only has fill.
+                            #[allow(deprecated)]
+                            window.paint_quad(gpui::fill(bounds, caret_color));
+                        }
                         if !reveal.replace(false) {
                             return;
                         }
-                        let Some(caret) = layout.position_for_index(at) else { return };
                         let viewport = scroll.bounds();
                         let offset = scroll.offset();
                         let y = caret_scroll_offset(
@@ -1165,28 +1223,47 @@ impl Launcher {
 
     fn render_header(&self, theme: &Theme) -> Option<impl IntoElement> {
         let h = self.header.as_ref()?;
+        let text = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .child(
+                div()
+                    .truncate()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(h.title.clone()),
+            )
+            .children(h.subtitle.clone().map(|s| {
+                div()
+                    .truncate()
+                    .text_size(px(theme.font_size - 2.))
+                    .text_color(theme.muted)
+                    .child(s)
+            }));
+        let badge = h.badge.clone().map(|b| {
+            div()
+                .flex_none()
+                .px(px(6.))
+                .rounded(px(4.))
+                .text_size(px(theme.font_size - 3.))
+                .text_color(theme.muted)
+                .border(px(1.))
+                .border_color(theme.border)
+                .child(b)
+        });
         Some(
             div()
                 .flex()
                 .flex_none()
-                .flex_col()
+                .items_center()
+                .gap(px(10.))
                 .px(px(theme.padding + 4.))
                 .py(px(8.))
                 .border_b(px(theme.border_width))
                 .border_color(theme.border)
-                .child(
-                    div()
-                        .truncate()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(h.title.clone()),
-                )
-                .children(h.subtitle.clone().map(|s| {
-                    div()
-                        .truncate()
-                        .text_size(px(theme.font_size - 2.))
-                        .text_color(theme.muted)
-                        .child(s)
-                })),
+                .child(text)
+                .children(badge),
         )
     }
 

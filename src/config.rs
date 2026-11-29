@@ -29,6 +29,18 @@ pub struct Theme {
     /// "below" (two-line rows), "inline" (after the title) or "hidden".
     pub subtitle: SubtitleMode,
     pub icon_size: f32,
+    /// The text cursor in the input, in both filter and compose boxes.
+    pub cursor: CursorStyle,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum CursorStyle {
+    /// A thin vertical line before the character.
+    Bar,
+    /// The character under the cursor, inverted.
+    Block,
+    /// A line under the character.
+    Underline,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -63,6 +75,7 @@ impl Default for Theme {
             blur: true,
             subtitle: SubtitleMode::Below,
             icon_size: 18.0,
+            cursor: CursorStyle::Bar,
         }
     }
 }

@@ -26,10 +26,8 @@ It downloads the release binary for your machine: macOS or Linux, arm64 or x86_6
 | | |
 |---|---|
 | `--service` | start flick at login |
-| `--agents` | set up the agent picker (see Agents) |
+| `--agents` | set up the agent picker. See [Agents](#examples) |
 | `--source` | build with cargo instead. `./install.sh` from a checkout always does |
-
-A release is a `v*` tag: `git tag v0.2.0 && git push --tags`. CI builds every target and publishes them.
 
 **Open** with `flick toggle web`. `open`, `toggle`, and `reload` start the daemon if it isn't running.
 
@@ -44,6 +42,184 @@ hyper - g : flick toggle web
 macOS can bind in config: `hotkey = "hyper+g"`. No Accessibility permission. Linux ignores `hotkey`. Bind the CLI. `cmd` means Super.
 
 Wayland draws a layer-shell overlay, or a normal window if the compositor has none. Click outside to dismiss.
+
+---
+
+## Examples
+
+Each one is a Lua file in [`config/lua/`](config/lua). The installer copies them into a new config. Copy one into `~/.config/flick/lua/`, `require` it from `init.lua`, and change what you like.
+
+<details>
+<summary><b>Web</b>: bookmarks, history, open tabs, and search</summary>
+
+<br>
+
+[`config/lua/web.lua`](config/lua/web.lua). Reads a Chromium-family browser profile: Chrome, Chromium, Brave, Edge.
+
+```lua
+-- init.lua
+local web = require("web")
+web.opts.app = "Brave Browser"
+web.opts.profile = flick.home .. "/Library/Application Support/BraveSoftware/Brave-Browser/Default"
+web.setup()
+```
+
+Bind `flick toggle web`. Type to fuzzy-find bookmarks. `h:` searches history. Anything else offers search rows, or an "Open" row when it looks like a URL. A `!bang` goes straight to DuckDuckGo.
+
+| Key | |
+|---|---|
+| `enter` | open |
+| `alt-enter` | replace the current tab (macOS) |
+| `ctrl-t` | new window |
+| `ctrl-y` | copy the URL |
+
+**`web.opts`**, set before `setup()`:
+
+| | |
+|---|---|
+| `app` | macOS: an app for `open -a`, like `"Google Chrome"`. Linux: a command, like `"chromium"` |
+| `profile` | the profile directory. It holds `Bookmarks`, `History`, `Favicons` |
+| `search` | search URL. `%s` is the query. Default DuckDuckGo |
+| `engines` | search rows: `{ name, bang, icon }`. The bang rides along to DuckDuckGo |
+| `app_mode` | bookmark names that open as an app window: `{ ["Spotify"] = true }` |
+| `history_limit` | rows read from history. Default 3000 |
+| `open_tabs` | list open tabs. Needs the browser started with `--remote-debugging-port=9222` |
+| `shots` | a directory of `sha1(url).png` screenshots for the preview |
+
+Profile directories:
+
+| | macOS | Linux |
+|---|---|---|
+| Chrome | `~/Library/Application Support/Google/Chrome/Default` | `~/.config/google-chrome/Default` |
+| Chromium | `~/Library/Application Support/Chromium/Default` | `~/.config/chromium/Default` |
+| Brave | `~/Library/Application Support/BraveSoftware/Brave-Browser/Default` | `~/.config/BraveSoftware/Brave-Browser/Default` |
+| Edge | `~/Library/Application Support/Microsoft Edge/Default` | `~/.config/microsoft-edge/Default` |
+
+Another profile is `Profile 1`, `Profile 2`… beside `Default`.
+
+Size, keys, and preview go through `pickers.web` like any picker:
+
+```lua
+flick.setup { pickers = { web = { window = { width = 900, max_rows = 8 }, preview = true } } }
+```
+
+</details>
+
+<details>
+<summary><b>Agents</b>: reply to coding agents running in Rex</summary>
+
+<br>
+
+[`config/lua/agent.lua`](config/lua/agent.lua). When a coding agent in a [Rex](https://www.superlogical.com/rex/docs/installation) terminal finishes or asks you something, flick opens with its last reply. Read it, type an answer, press Enter. The answer lands in the agent's terminal as one message, newlines and all. You never leave what you were doing.
+
+Works with [pi](https://github.com/earendil-works/pi) today. The agent has to run directly in a Rex terminal, not in tmux inside one.
+
+**Set up**
+
+```sh
+curl -fsSL https://github.com/aaronshahriari/flick/raw/master/install.sh | sh -s -- --service --agents
+```
+
+`--agents` installs the pi hook, starts a watcher for this machine's Rex server at login, and adds `lua/agent.lua`. It never edits a config you already have. Add the picker yourself:
+
+```lua
+-- init.lua
+require("agent").setup()
+```
+
+Pi sessions that are already running need `/reload`. On macOS, run the installer from a Rex terminal, so it can find `rex`.
+
+**Use**
+
+| Key | |
+|---|---|
+| `enter` | send the reply |
+| `shift-enter` | new line |
+| `ctrl-n` `ctrl-p` | scroll the reply. `cmd-n` `cmd-p` too |
+| `pageup` `pagedown` | scroll a page |
+| `ctrl-r` | reload the reply |
+| `escape` | close. The draft is dropped |
+
+The header shows the session, the folder, and a badge: the agent's name when it's done, or `needs an answer`, `needs permission`, or `error`. It opens for those states only. A password prompt never opens it.
+
+Empty Enter does nothing. While you're writing, another agent finishing doesn't replace your draft. Paste keeps newlines.
+
+**Agents on other machines**
+
+Any `rex hosts` label works. Install the hook there, and run a watcher for it here, where flick runs:
+
+```sh
+flick agent install pi --host hp
+flick agent service local hp      # one watcher per host, restarted when a host drops
+```
+
+**Change it**
+
+```lua
+flick.setup {
+  pickers = {
+    agent = {
+      window  = { width = 900, height = 700, position = "center" },
+      preview = { height = 0.8 },                -- the reply's share of the panel
+      input   = { max_lines = 8, placeholder = "Say something…" },
+      keys    = { ["ctrl-j"] = "preview_down", ["ctrl-k"] = "preview_up" },
+      theme   = { font_size = 15 },
+      footer  = true,
+    },
+  },
+}
+```
+
+Defaults: 760×620, the reply takes 72%, and the box grows to 6 lines.
+
+**Try it without an agent.** In any Rex terminal, pretend to be one:
+
+```sh
+id=${REX_BLOCK#block:}; mkdir -p ~/.cache/flick/agents
+printf '{"harness":"test","cwd":"%s","markdown":"# Hi\\n\\nReply with `echo hello`","at":%s}' \
+  "$PWD" "$(date +%s000)" > ~/.cache/flick/agents/$id.json
+printf '\e]7501;state=done:app=test\e\\'
+```
+
+flick opens. Your reply runs in that terminal. To go again, change state first: `printf '\e]7501;state=working:app=test\e\\'`, then the `done` line.
+
+**How it works**
+
+```
+agent machine                                where flick runs
+pi ──hook──▶ ~/.cache/flick/agents/<block>.json
+   ──OSC 7501 "done"──▶ Rex ──event──▶ watcher ──rex cp──▶ flick open agent <key>
+                        Rex ◀──paste + Enter── picker ◀── you
+```
+
+- **Hook.** `~/.pi/agent/extensions/flick.ts`. When a run settles, it writes the last reply to `~/.cache/flick/agents/`. It does nothing outside Rex.
+- **Watcher.** A Rex script that runs where flick runs, one per host. It copies the hook's file over and opens the picker.
+- **Picker.** Reads that file. Enter sends a Rex paste event, then Enter. Rex adds bracketed paste when the agent asked for it, so newlines stay inside one message.
+
+| | |
+|---|---|
+| `flick agent install pi [--host H]` | install the hook here, or on a Rex host |
+| `flick agent watch [H]` | run a watcher in the foreground |
+| `flick agent service [--remove] [H…]` | watchers at login. systemd on Linux, launchd on macOS |
+
+rex is found through `FLICK_REX`, then `REX_BIN_DIR` (set in Rex terminals), then `PATH`.
+
+**When nothing opens**
+
+```sh
+ls ~/.cache/flick/agents/        # <id>.json: the hook wrote. local--<id>.json: the watcher copied
+journalctl --user -u flick-agent-watch@local -f    # Linux
+tail -f ~/.cache/flick/agent-watch-local.log      # macOS
+```
+
+**Remove**
+
+```sh
+flick agent service --remove local
+rm ~/.pi/agent/extensions/flick.ts
+```
+
+</details>
 
 ---
 
@@ -62,12 +238,11 @@ Wayland draws a layer-shell overlay, or a normal window if the compositor has no
 ├── init.lua       setup, and which pickers to load
 ├── theme.lua      colours, type, sizes
 └── lua/
-    └── web.lua    bookmarks, h: history, search
+    ├── web.lua    bookmarks, h: history, search
+    └── agent.lua  reply to coding agents in Rex
 ```
 
 `themes/night.lua` is `require("themes.night")`. Saving any `.lua` here reloads. Errors show in the popup and the log.
-
-The installer copies this tree. The shipped picker is `web`.
 
 ### init.lua
 
@@ -100,8 +275,13 @@ flick.bind("hyper+g", "web")      -- macOS. same as hotkey above
 
 `background` `foreground` `muted` `accent` `selection` `selection_foreground` `border` `match` `preview_background` `error`
 `font` `mono_font` `font_size` `input_font_size` `row_height` `subtitle` (`below` `inline` `hidden`) `icon_size` `radius` `border_width` `padding` `blur`
+`cursor` (`bar` `block` `underline`)
 
-`font` is an installed family.
+`font` is an installed family. Every key works globally, per picker (`theme = {...}` in the picker), or in `pickers.<name>.theme`:
+
+```lua
+flick.setup { theme = { cursor = "block" }, pickers = { agent = { theme = { cursor = "bar" } } } }
+```
 
 **Keys.** Defaults: arrows, page up/down, `cmd-up`, `cmd-down`, escape.
 `down` `up` `page_down` `page_up` `first` `last` `close` `toggle_preview` `clear` `reload` `noop`
@@ -150,27 +330,6 @@ flick.picker("name", {
 })
 ```
 
-No `items`, `sources`, or `query`: no list. The panel is header, pane, input. `preview(nil, ctx)` fills the pane on open and on `ctx:refresh()`. The pane opens scrolled to the bottom.
-
-```lua
-flick.picker("agent", {
-  preview_window = { position = "above", height = 0.72, scroll = true, visible = true },
-  header = function(ctx) return { title = "pi", subtitle = ctx.arg } end,  -- or a string
-  preview = function(_, ctx) return { markdown = read(ctx.arg) } end,
-  input = { mode = "compose", newline = "shift-enter", placeholder = "Reply…", max_lines = 6 },
-  keys = { ["ctrl-n"] = "preview_down", ["ctrl-p"] = "preview_up" },
-  actions = {
-    enter = function(_, ctx)
-      flick.spawn({ "rex", "send", "-b", ctx.arg }, { input = flick.bracketed_paste(ctx.input) .. "\r" })
-    end,
-  },
-})
-```
-
-Compose mode keeps typing in Rust: no Lua per key. `newline` inserts a line, Enter runs `enter` once with the whole text in `ctx.input`. Empty Enter does nothing. Paste keeps newlines. `flick open agent <id>` leaves the box empty and sets `ctx.arg`. While the box has text, another open of the same picker is ignored.
-
-The header sits above the pane and does not scroll. It runs on open and on `ctx:refresh()`.
-
 Titles are fuzzy-matched, fzf syntax. `match` matches something other than the title.
 
 The UI reads `title`, `subtitle`, `icon` (image path, emoji, or a glyph), and `badge`. Other fields are yours. Actions and previews get your table back.
@@ -178,6 +337,31 @@ The UI reads `title`, `subtitle`, `icon` (image path, emoji, or a glyph), and `b
 No `enter` action: flick opens `url` or `path`, or spawns `cmd`.
 
 The popup hides after an action, unless you call `ctx:keep_open()`, `ctx:set_query(q)`, `ctx:refresh()`, or `ctx:open("picker", q)`. Also `ctx.query`, `ctx.input` (the same text), `ctx.arg` (from `flick open`), `ctx.key`, `ctx.picker`.
+
+**No list.** Leave out `items`, `sources`, and `query`. The panel is a header, a pane, and the input. `preview(nil, ctx)` fills the pane on open and on `ctx:refresh()`, and it opens scrolled to the bottom. With `input.mode = "compose"` the input is a multi-line box. A scratch pad:
+
+```lua
+local NOTES = flick.expand("~/notes.md")
+
+flick.picker("notes", {
+  header = { title = "Notes", subtitle = "~/notes.md", badge = "md" },  -- or a function(ctx), or a string
+  preview_window = { position = "above", visible = true },
+  preview = function() return { markdown = flick.read_file(NOTES) or "" } end,
+  input = { mode = "compose", newline = "shift-enter", placeholder = "Add a note…", max_lines = 6 },
+  keys = { ["ctrl-n"] = "preview_down", ["ctrl-p"] = "preview_up" },
+  actions = {
+    enter = function(_, ctx)
+      flick.write_file(NOTES, (flick.read_file(NOTES) or "") .. "\n" .. ctx.input .. "\n")
+      ctx:set_query("")          -- clear the box
+      ctx:refresh()              -- reread the pane, stay open
+    end,
+  },
+})
+```
+
+Compose mode keeps typing in Rust: no Lua per key. `newline` inserts a line. Enter runs `enter` once, with the whole text in `ctx.input`. Empty Enter does nothing. Paste keeps newlines. `flick open notes <arg>` leaves the box empty and sets `ctx.arg`. While the box has text, another open of the same picker is ignored.
+
+The header sits above the pane and does not scroll. It runs on open and on `ctx:refresh()`.
 
 ### Helpers
 
@@ -214,33 +398,9 @@ On Linux those call `xdg-open`, `wl-copy` / `wl-paste` (or `xclip`), and `notify
 | `flick reload` | reread config |
 | `flick list` | picker names |
 | `flick quit` | stop. a login service does not restart a clean exit |
-| `flick agent ...` | see Agents |
+| `flick agent …` | the agent picker's hook and watchers. See [Agents](#examples) |
 
----
-
-## Agents
-
-Reply to coding agents running in [Rex](https://www.superlogical.com/rex/docs/installation) from a popup. When an agent finishes or asks something, flick opens with its last reply. Type, Enter, and it lands in the agent's terminal as one message.
-
-`install.sh --agents` does the local setup: the pi hook, a watcher for this machine's Rex server, and `lua/agent.lua`. By hand:
-
-```sh
-flick agent install pi              # this machine
-flick agent install pi --host hp    # any `rex hosts` label, over rex cp
-flick agent watch                   # where flick runs; one per host: flick agent watch hp
-```
-
-```lua
-require("agent").setup()            -- init.lua
-```
-
-- The hook (`~/.pi/agent/extensions/flick.ts`) writes the last reply to `~/.cache/flick/agents/` on the agent's machine. Nothing outside a Rex terminal.
-- The watcher is a Rex script. It runs where flick runs, hears done, error, and blocked (permission, question), copies the hook's file over with `rex cp`, and runs `flick open agent <key>`.
-- Enter sends a Rex paste event, then Enter. Rex adds bracketed paste when the agent asked for it.
-- At login: `flick agent service local hp` runs one watcher per host, restarted when a host drops. systemd on Linux, launchd on macOS. `--remove` undoes it.
-- rex is found through `FLICK_REX`, then `REX_BIN_DIR` (set in Rex terminals), then `PATH`. `service` saves the path, so on macOS run it from a Rex terminal.
-
-Only pi has a hook so far.
+A release is a `v*` tag: `git tag v0.2.0 && git push --tags`. CI builds every target and publishes them.
 
 ---
 

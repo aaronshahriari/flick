@@ -24,19 +24,32 @@ local function basename(p)
   return p and (p:match("([^/]+)/*$") or p) or "?"
 end
 
+-- What the badge says: the harness when it's done, else what it's waiting for.
+local STATE = {
+  error = "error",
+  blocked = "needs you",
+  question = "needs an answer",
+  permission = "needs permission",
+}
+
+-- /home/me/x and /Users/me/x read as ~/x. A remote host shows as host:~/x.
+local function tidy(path)
+  path = path or "?"
+  path = path:gsub("^/home/[^/]+", "~"):gsub("^/Users/[^/]+", "~")
+  return path
+end
+
 local function header(ctx)
   local a = load(ctx.arg)
   if not a then
-    return { title = "agent", subtitle = "nothing cached for " .. tostring(ctx.arg) }
+    return { title = "Nothing to show", subtitle = tostring(ctx.arg) }
   end
-  local state = a.state or "done"
-  if a.kind and a.kind ~= "" then state = state .. " · " .. a.kind end
-  local where = a.cwd or "?"
+  local where = tidy(a.cwd)
   if a.host and a.host ~= "" then where = a.host .. ":" .. where end
-  local name = (a.name and a.name ~= "") and a.name or basename(a.cwd)
   return {
-    title = (a.harness or "agent") .. " · " .. name,
-    subtitle = where .. "  ·  " .. state,
+    title = (a.name and a.name ~= "") and a.name or basename(a.cwd),
+    subtitle = where,
+    badge = STATE[a.kind] or STATE[a.state] or a.harness or "agent",
   }
 end
 

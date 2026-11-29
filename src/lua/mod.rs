@@ -474,10 +474,12 @@ impl Runtime {
             Value::String(s) => Some(Header {
                 title: s.to_string_lossy().to_string(),
                 subtitle: None,
+                badge: None,
             }),
             Value::Table(t) => Some(Header {
                 title: t.get::<Option<String>>("title")?.unwrap_or_default(),
                 subtitle: t.get("subtitle")?,
+                badge: t.get("badge")?,
             }),
             _ => None,
         })
@@ -869,6 +871,13 @@ fn parse_theme(t: Option<Table>, base: &Theme) -> anyhow::Result<Theme> {
             Some(o) => anyhow::bail!("theme.subtitle: expected below/inline/hidden, got {o:?}"),
         },
         icon_size: num(&t, "icon_size")?.unwrap_or(base.icon_size),
+        cursor: match t.get::<Option<String>>("cursor")?.as_deref() {
+            None => base.cursor,
+            Some("bar") | Some("line") | Some("beam") => CursorStyle::Bar,
+            Some("block") => CursorStyle::Block,
+            Some("underline") => CursorStyle::Underline,
+            Some(o) => anyhow::bail!("theme.cursor: expected bar/block/underline, got {o:?}"),
+        },
     })
 }
 
