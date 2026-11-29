@@ -10,46 +10,20 @@
 <p align="center">A fast launcher. Lua decides what it shows.</p>
 
 <p align="center">
-  <sub>
-    <a href="LICENSE">MIT</a>
-    &nbsp;·&nbsp; macOS
-    &nbsp;·&nbsp; Linux
-    &nbsp;·&nbsp; <a href="https://gpui.rs">GPUI</a>
-  </sub>
+  <a href="LICENSE">MIT</a> · macOS · Linux · <a href="https://gpui.rs">GPUI</a>
 </p>
 
 ---
 
-<table>
-<tr>
-<td width="50%" valign="top">
-
-**Install**
-
 ```sh
-# binary, and a config if you don't have one
-curl -fsSL https://raw.githubusercontent.com/aaronshahriari/flick/master/install.sh | sh
-
-# also start at login
-curl -fsSL https://raw.githubusercontent.com/aaronshahriari/flick/master/install.sh | sh -s -- --agent
+curl -fsSL \
+  https://github.com/aaronshahriari/flick/raw/master/install.sh \
+  | sh
 ```
 
-Same command on macOS and Linux. From a checkout: `./install.sh`.
+`--agent` starts it at login. From a checkout, `./install.sh`.
 
-Needs [Rust](https://rustup.rs). On Linux, also `wayland libxkbcommon libxkbcommon-x11 libxcb fontconfig freetype2` and a Vulkan driver.
-
-An existing config is left alone.
-
-</td>
-<td width="50%" valign="top">
-
-**Open**
-
-```sh
-flick toggle web
-```
-
-`open`, `toggle`, and `reload` start the daemon if it isn't running.
+**Open** with `flick toggle web`. `open`, `toggle`, and `reload` start the daemon if it isn't running.
 
 ```
 # Hyprland
@@ -59,14 +33,9 @@ bind = SUPER, G, exec, flick toggle web
 hyper - g : flick toggle web
 ```
 
-macOS can bind in config: `hotkey = "hyper+g"`. No Accessibility permission.
-Linux ignores `hotkey`. Bind the CLI. `cmd` means Super.
+macOS can bind in config: `hotkey = "hyper+g"`. No Accessibility permission. Linux ignores `hotkey`. Bind the CLI. `cmd` means Super.
 
 Wayland draws a layer-shell overlay, or a normal window if the compositor has none. Click outside to dismiss.
-
-</td>
-</tr>
-</table>
 
 ---
 
@@ -212,4 +181,4 @@ On Linux those call `xdg-open`, `wl-copy` / `wl-paste` (or `xclip`), and `notify
 
 ---
 
-<p align="center"><sub><a href="LICENSE">MIT</a> · 2026 Aaron Shahriari</sub></p>
+<p align="center"><a href="LICENSE">MIT</a> · Aaron Shahriari</p>
