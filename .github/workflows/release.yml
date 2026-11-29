@@ -48,6 +48,54 @@ jobs:
       - name: Build
         run: cargo build --release --target ${{ matrix.target }}
 
+      # Developer ID signature (hardened runtime) + Apple notarization. A bare
+      # binary can't be stapled; Gatekeeper and EDR look the ticket up online.
+      - name: Sign and notarize (macOS)
+        if: runner.os == 'macOS'
+        env:
+          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "$MACOS_CERT_P12" ]; then
+            echo "::warning::no signing secrets; shipping an unsigned binary"
+            exit 0
+          fi
+          bin=target/${{ matrix.target }}/release/flick
+          kc=$RUNNER_TEMP/signing.keychain-db
+          kcpass=$(openssl rand -hex 16)
+          echo "$MACOS_CERT_P12" | base64 --decode > $RUNNER_TEMP/cert.p12
+          security create-keychain -p "$kcpass" "$kc"
+          security set-keychain-settings -lut 21600 "$kc"
+          security unlock-keychain -p "$kcpass" "$kc"
+          security import $RUNNER_TEMP/cert.p12 -k "$kc" -P "$MACOS_CERT_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$kcpass" "$kc" >/dev/null
+          security list-keychains -d user -s "$kc" $(security list-keychains -d user | tr -d '"')
+          rm $RUNNER_TEMP/cert.p12
+
+          codesign --force --timestamp --options runtime \
+            --identifier com.aaronshahriari.flick \
+            --keychain "$kc" --sign "$MACOS_SIGN_IDENTITY" "$bin"
+          codesign --verify --strict --verbose=2 "$bin"
+
+          echo "$ASC_KEY_P8" > $RUNNER_TEMP/key.p8
+          ditto -c -k "$bin" $RUNNER_TEMP/flick.zip
+          xcrun notarytool submit $RUNNER_TEMP/flick.zip --wait \
+            --key $RUNNER_TEMP/key.p8 --key-id "$ASC_KEY_ID" --issuer "$ASC_ISSUER_ID" \
+            | tee $RUNNER_TEMP/notary.txt
+          if ! grep -q 'status: Accepted' $RUNNER_TEMP/notary.txt; then
+            id=$(awk '/^ *id:/ {print $2; exit}' $RUNNER_TEMP/notary.txt)
+            xcrun notarytool log "$id" \
+              --key $RUNNER_TEMP/key.p8 --key-id "$ASC_KEY_ID" --issuer "$ASC_ISSUER_ID" || true
+            exit 1
+          fi
+          rm $RUNNER_TEMP/key.p8
+
       - name: Package
         shell: bash
         run: |
