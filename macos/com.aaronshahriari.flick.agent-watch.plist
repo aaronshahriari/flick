@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- The agent watcher at login: `flick agent supervise` runs a watcher per
+     host in ~/.cache/flick/agent-hosts. Registered by `flick agent service`. -->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.aaronshahriari.flick.agent-watch</string>
+  <key>BundleProgram</key>
+  <string>Contents/MacOS/flick</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>flick</string>
+    <string>agent</string>
+    <string>supervise</string>
+  </array>
+  <key>AssociatedBundleIdentifiers</key>
+  <array>
+    <string>com.aaronshahriari.flick</string>
+  </array>
+  <key>LimitLoadToSessionType</key>
+  <string>Aqua</string>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+  <key>ThrottleInterval</key>
+  <integer>15</integer>
+  <key>ProcessType</key>
+  <string>Background</string>
+</dict>
+</plist>

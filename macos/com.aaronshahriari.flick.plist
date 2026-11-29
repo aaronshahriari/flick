@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- The flick daemon at login. Registered by `flick service on` through
+     SMAppService; shows up in System Settings → Login Items as Flick. -->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.aaronshahriari.flick</string>
+  <key>BundleProgram</key>
+  <string>Contents/MacOS/flick</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>flick</string>
+    <string>daemon</string>
+  </array>
+  <key>AssociatedBundleIdentifiers</key>
+  <array>
+    <string>com.aaronshahriari.flick</string>
+  </array>
+  <key>LimitLoadToSessionType</key>
+  <string>Aqua</string>
+  <key>RunAtLoad</key>
+  <true/>
+  <!-- Restart after a crash; `flick quit` exits 0 and stays quit. -->
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+  <key>ProcessType</key>
+  <string>Interactive</string>
+</dict>
+</plist>

@@ -19,7 +19,8 @@ USAGE:
                                          or needs you (no HOST, or local: this
                                          machine's Rex server)
   flick agent service [--remove] [HOST…] run `watch` at login, one per host
-                                         (systemd on Linux, launchd on macOS)
+                                         (systemd on Linux, a Flick.app login
+                                         item on macOS)
 
 The hook writes the agent's last reply to ~/.cache/flick/agents/ on its own
 machine. The watcher runs where flick runs, copies that file over with
@@ -35,6 +36,7 @@ pub fn main(args: &[String]) -> anyhow::Result<()> {
         Some("install") => install(&args[1..]),
         Some("watch") => watch(host_arg(args.get(1).map(String::as_str))),
         Some("service") => service(&args[1..]),
+        Some("supervise") => supervise(),
         Some("-h" | "--help" | "help") | None => {
             println!("{USAGE}");
             Ok(())
@@ -142,21 +144,26 @@ fn watch(host: Option<&str>) -> anyhow::Result<()> {
 /// watch HOST` and restarts it when it exits.
 fn service(args: &[String]) -> anyhow::Result<()> {
     let remove = args.iter().any(|a| a == "--remove");
+    // --refresh: keep the hosts already listed, just restart the watcher.
+    let refresh = args.iter().any(|a| a == "--refresh");
     let mut hosts: Vec<&str> = args
         .iter()
         .map(String::as_str)
-        .filter(|a| *a != "--remove")
+        .filter(|a| !matches!(*a, "--remove" | "--refresh"))
         .collect();
-    if hosts.is_empty() {
+    if hosts.is_empty() && !refresh {
         hosts.push("local");
+    }
+    if refresh && std::env::consts::OS != "macos" {
+        return Ok(()); // systemd units already point at the installed binary
     }
     if let Some(bad) = hosts.iter().find(|h| h.is_empty() || h.contains(['/', ' ', '@'])) {
         bail!("{bad:?}: use a `rex hosts` label or local");
     }
     let flick = std::env::current_exe()?;
-    let rex = if remove { PathBuf::new() } else { rex_bin()? };
+    let rex = if remove || refresh { rex_bin().unwrap_or_default() } else { rex_bin()? };
     match std::env::consts::OS {
-        "macos" => launchd(&hosts, remove, &flick, &rex),
+        "macos" => launchd(&hosts, remove, &flick, &rex, refresh),
         "linux" => systemd(&hosts, remove, &flick, &rex),
         os => bail!("no login service for {os}; run `flick agent watch` yourself"),
     }
@@ -200,77 +207,112 @@ fn systemd(hosts: &[&str], remove: bool, flick: &Path, rex: &Path) -> anyhow::Re
     Ok(())
 }
 
-fn launchd(hosts: &[&str], remove: bool, flick: &Path, rex: &Path) -> anyhow::Result<()> {
-    let agents = paths::home().join("Library/LaunchAgents");
-    let uid = String::from_utf8(Command::new("id").arg("-u").output()?.stdout)?;
-    let domain = format!("gui/{}", uid.trim());
-    let logs = paths::cache_dir();
-    for host in hosts {
-        let label = format!("com.flick.agent-watch.{host}");
-        let plist = agents.join(format!("{label}.plist"));
-        // Ignore "not loaded".
-        Command::new("launchctl")
-            .args(["bootout", &format!("{domain}/{label}")])
-            .stderr(std::process::Stdio::null())
-            .status()
-            .ok();
-        if remove {
-            std::fs::remove_file(&plist).ok();
-            println!("removed {label}");
-            continue;
+/// macOS: one login item inside Flick.app (`flick agent supervise`) runs a
+/// watcher per host listed in ~/.cache/flick/agent-hosts.
+#[cfg(target_os = "macos")]
+fn launchd(hosts: &[&str], remove: bool, _flick: &Path, rex: &Path, refresh: bool) -> anyhow::Result<()> {
+    use crate::platform::login_macos::{self as login, AGENT_WATCH};
+    let (old_rex, mut list) = read_hosts();
+    for h in login::remove_legacy() {
+        if !list.contains(&h) {
+            list.push(h);
         }
-        let x = |p: &Path| xml_escape(&p.to_string_lossy());
-        write(
-            &plist,
-            &format!(
-                r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key>
-  <string>{label}</string>
-  <key>ProgramArguments</key>
-  <array>
-    <string>{flick}</string>
-    <string>agent</string>
-    <string>watch</string>
-    <string>{host}</string>
-  </array>
-  <key>EnvironmentVariables</key>
-  <dict>
-    <key>FLICK_REX</key>
-    <string>{rex}</string>
-  </dict>
-  <key>RunAtLoad</key>
-  <true/>
-  <!-- A host that drops, or isn't up yet, ends the watcher. Try again. -->
-  <key>KeepAlive</key>
-  <true/>
-  <key>ThrottleInterval</key>
-  <integer>15</integer>
-  <key>ProcessType</key>
-  <string>Background</string>
-  <key>StandardOutPath</key>
-  <string>{log}</string>
-  <key>StandardErrorPath</key>
-  <string>{log}</string>
-</dict>
-</plist>
-"#,
-                flick = x(flick),
-                rex = x(rex),
-                host = xml_escape(host),
-                log = x(&logs.join(format!("agent-watch-{host}.log"))),
-            ),
-        )?;
-        run(Command::new("launchctl").args(["bootstrap", &domain]).arg(&plist))?;
-        println!("running {label} ({})", plist.display());
     }
+    if !refresh {
+        for h in hosts {
+            let h = h.to_string();
+            if remove {
+                list.retain(|x| *x != h);
+                println!("removed {h}");
+            } else if !list.contains(&h) {
+                list.push(h);
+            }
+        }
+    }
+    let rex = if rex.as_os_str().is_empty() { old_rex.unwrap_or_default() } else { rex.to_path_buf() };
+    let mut body = String::from("# Written by `flick agent service`. rex=, then one Rex host per line.\n");
+    body.push_str(&format!("rex={}\n", rex.display()));
+    for h in &list {
+        body.push_str(h);
+        body.push('\n');
+    }
+    write(&hosts_file(), &body)?;
+    if list.is_empty() {
+        login::disable(AGENT_WATCH)?;
+        println!("watcher off");
+        return Ok(());
+    }
+    let st = login::enable(AGENT_WATCH)?;
+    println!("watcher {} ({})", st.describe(), list.join(" "));
     Ok(())
 }
 
-fn xml_escape(s: &str) -> String {
-    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+#[cfg(not(target_os = "macos"))]
+fn launchd(_: &[&str], _: bool, _: &Path, _: &Path, _: bool) -> anyhow::Result<()> {
+    bail!("launchd is macOS-only")
+}
+
+fn hosts_file() -> PathBuf {
+    paths::cache_dir().join("agent-hosts")
+}
+
+/// (rex path, hosts) from ~/.cache/flick/agent-hosts.
+fn read_hosts() -> (Option<PathBuf>, Vec<String>) {
+    let mut rex = None;
+    let mut hosts = vec![];
+    for line in std::fs::read_to_string(hosts_file()).unwrap_or_default().lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        match line.strip_prefix("rex=") {
+            Some(p) if !p.is_empty() => rex = Some(PathBuf::from(p)),
+            Some(_) => {}
+            None => hosts.push(line.to_string()),
+        }
+    }
+    (rex, hosts)
+}
+
+/// The macOS login item: run `flick agent watch HOST` for every listed host
+/// and restart each one 15s after it exits. Exits 0 (and launchd leaves it
+/// alone) when there are no hosts.
+fn supervise() -> anyhow::Result<()> {
+    let (rex, hosts) = read_hosts();
+    if hosts.is_empty() {
+        return Ok(());
+    }
+    let flick = std::env::current_exe()?;
+    let threads: Vec<_> = hosts
+        .into_iter()
+        .map(|host| {
+            let flick = flick.clone();
+            let rex = rex.clone();
+            std::thread::spawn(move || loop {
+                let log = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(paths::cache_dir().join(format!("agent-watch-{host}.log")));
+                let mut cmd = Command::new(&flick);
+                cmd.args(["agent", "watch", &host]);
+                if let Some(r) = &rex {
+                    cmd.env("FLICK_REX", r);
+                }
+                if let Ok(f) = log {
+                    if let Ok(f2) = f.try_clone() {
+                        cmd.stdout(f2);
+                    }
+                    cmd.stderr(f);
+                }
+                cmd.status().ok();
+                std::thread::sleep(std::time::Duration::from_secs(15));
+            })
+        })
+        .collect();
+    for t in threads {
+        t.join().ok();
+    }
+    Ok(())
 }
 
 fn run(cmd: &mut Command) -> anyhow::Result<()> {

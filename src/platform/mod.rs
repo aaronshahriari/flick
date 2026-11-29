@@ -11,6 +11,8 @@ use crate::config::WindowCfg;
 #[cfg(target_os = "macos")]
 mod hotkeys_macos;
 #[cfg(target_os = "macos")]
+pub mod login_macos;
+#[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
 pub use hotkeys_macos::Hotkeys;

@@ -25,6 +25,7 @@ USAGE:
   flick reload              reload the Lua config
   flick list                list picker names
   flick agent ...           reply to coding agents in Rex (flick agent help)
+  flick service on|off|status  start flick at login (macOS: a Flick.app login item)
   flick quit                stop the daemon
 
 open/toggle/reload start the daemon if it isn't running. Bind them in your
@@ -50,10 +51,18 @@ pub fn log(msg: &str) {
 }
 
 fn main() {
+    #[cfg(target_os = "macos")]
+    platform::login_macos::exec_from_bundle();
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         None | Some("daemon") | Some("run") => daemon(),
         Some("-h") | Some("--help") | Some("help") => println!("{USAGE}"),
+        Some("service") => {
+            if let Err(e) = service(args.get(1).map(String::as_str)) {
+                eprintln!("flick: {e:#}");
+                std::process::exit(1);
+            }
+        }
         Some("agent") => {
             if let Err(e) = agent::main(&args[1..]) {
                 eprintln!("flick: {e:#}");
@@ -76,6 +85,30 @@ fn main() {
             }
         },
     }
+}
+
+/// `flick service on|off|status`: the daemon as a login item.
+#[cfg(target_os = "macos")]
+fn service(cmd: Option<&str>) -> anyhow::Result<()> {
+    use platform::login_macos::{self as login, DAEMON};
+    match cmd {
+        Some("on") => {
+            login::remove_legacy();
+            println!("service {}", login::enable(DAEMON)?.describe());
+        }
+        Some("off") => {
+            login::disable(DAEMON)?;
+            println!("service off");
+        }
+        Some("status") | None => println!("service {}", login::status(DAEMON)?.describe()),
+        Some(other) => anyhow::bail!("unknown service command {other:?}; on, off or status"),
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn service(_: Option<&str>) -> anyhow::Result<()> {
+    anyhow::bail!("on Linux, run install.sh --service (a systemd user unit)")
 }
 
 /// Send a CLI command to the daemon, starting the daemon first if it isn't
