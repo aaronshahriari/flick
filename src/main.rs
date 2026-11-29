@@ -1,6 +1,8 @@
+mod agent;
 mod config;
 mod ipc;
 mod lua;
+mod markdown;
 mod matcher;
 mod model;
 mod paths;
@@ -17,11 +19,12 @@ flick — a Lua-configured launcher
 
 USAGE:
   flick [daemon]            run the launcher (once, at login)
-  flick open <picker> [q]   show a picker, optionally with a query
+  flick open <picker> [arg]  show a picker, with a query (or ctx.arg)
   flick toggle <picker>     show, or hide if already showing
   flick hide                hide the launcher
   flick reload              reload the Lua config
   flick list                list picker names
+  flick agent ...           reply to coding agents in Rex (flick agent help)
   flick quit                stop the daemon
 
 open/toggle/reload start the daemon if it isn't running. Bind them in your
@@ -51,6 +54,12 @@ fn main() {
     match args.first().map(String::as_str) {
         None | Some("daemon") | Some("run") => daemon(),
         Some("-h") | Some("--help") | Some("help") => println!("{USAGE}"),
+        Some("agent") => {
+            if let Err(e) = agent::main(&args[1..]) {
+                eprintln!("flick: {e:#}");
+                std::process::exit(1);
+            }
+        }
         Some(_) => match send_or_start(&args) {
             Ok(reply) => {
                 if let Some(err) = reply.strip_prefix("err ") {

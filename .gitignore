@@ -1,1 +1,5 @@
 target/
+.pi/
+.env
+.env.*
+.DS_Store

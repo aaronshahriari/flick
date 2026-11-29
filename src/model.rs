@@ -50,8 +50,17 @@ pub struct Preview {
     pub image: Option<PathBuf>,
     pub title: Option<String>,
     pub text: Option<String>,
+    /// Wins over `text`.
+    pub markdown: Option<String>,
     pub mono: bool,
     pub meta: Vec<(String, String)>,
+}
+
+/// The fixed strip above the pane. Filled on open and on `ctx:refresh()`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Header {
+    pub title: String,
+    pub subtitle: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]

@@ -39,11 +39,32 @@ pub fn install(lua: &Lua, config_dir: &Path) -> LuaResult<()> {
         })?,
     )?;
 
+    // spawn(cmd, {input=, cwd=, env=}). `input` goes to the child's stdin,
+    // written from the reaper thread so a big write never blocks Lua.
     flick.set(
         "spawn",
         lua.create_function(|_, (spec, opts): (Value, Option<Table>)| {
+            let input = match &opts {
+                Some(o) => o.get::<Option<mlua::String>>("input")?,
+                None => None,
+            };
             let cmd = build_command(spec, opts.as_ref())?;
-            spawn_detached(cmd).map_err(mlua::Error::external)
+            let input = input.map(|s| s.as_bytes().to_vec());
+            spawn_detached_input(cmd, input).map_err(mlua::Error::external)
+        })?,
+    )?;
+
+    // Wrap text in bracketed-paste markers so a terminal program reads its
+    // newlines as data, not as Enter. No trailing CR: the caller adds one to
+    // submit.
+    flick.set(
+        "bracketed_paste",
+        lua.create_function(|lua, text: mlua::String| {
+            let mut out = Vec::with_capacity(text.as_bytes().len() + 12);
+            out.extend_from_slice(b"\x1b[200~");
+            out.extend_from_slice(&text.as_bytes());
+            out.extend_from_slice(b"\x1b[201~");
+            lua.create_string(out)
         })?,
     )?;
 
@@ -426,14 +447,24 @@ fn build_command(spec: Value, opts: Option<&Table>) -> LuaResult<Command> {
 }
 
 /// Fire and forget. A thread reaps the child so it never lingers as a zombie.
-fn spawn_detached(mut cmd: Command) -> std::io::Result<u32> {
+fn spawn_detached(cmd: Command) -> std::io::Result<u32> {
+    spawn_detached_input(cmd, None)
+}
+
+/// As `spawn_detached`, with `input` written to stdin and stdin then closed.
+fn spawn_detached_input(mut cmd: Command, input: Option<Vec<u8>>) -> std::io::Result<u32> {
     let mut child = cmd
-        .stdin(Stdio::null())
+        .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()?;
     let pid = child.id();
+    let stdin = child.stdin.take();
     std::thread::spawn(move || {
+        if let (Some(input), Some(mut stdin)) = (input, stdin) {
+            stdin.write_all(&input).ok();
+            drop(stdin);
+        }
         child.wait().ok();
     });
     Ok(pid)

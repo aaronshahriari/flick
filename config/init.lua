@@ -24,10 +24,8 @@ flick.setup({
 
 	-- Defaults are plain macOS: arrows, page up/down, cmd-up/down, escape.
 	-- Built-ins: down up page_down page_up first last close
-	-- toggle_preview clear reload noop.
-	-- Karabiner turns physical Ctrl into Cmd outside terminals, and flick never
-	-- becomes the frontmost app, so the same keypress arrives as ctrl-n or
-	-- cmd-n depending on what's behind the popup. Bind both.
+	-- toggle_preview clear reload noop, and preview_down preview_up
+	-- preview_page_down preview_page_up preview_top preview_bottom for the pane.
 	keys = {
 		["cmd-n"] = "down",
 		["cmd-p"] = "up",

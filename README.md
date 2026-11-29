@@ -21,7 +21,9 @@ curl -fsSL \
   | sh
 ```
 
-`--agent` starts it at login. From a checkout, `./install.sh`.
+It downloads the release binary for your machine: macOS arm64 or x86_64, Linux x86_64. `--agent` starts it at login. `--source` builds with cargo instead, and so does `./install.sh` from a checkout. While the repo is private, `gh auth login` first and run `gh api repos/aaronshahriari/flick/contents/install.sh -H 'Accept: application/vnd.github.raw' | sh`.
+
+A release is a `v*` tag: `git tag v0.2.0 && git push --tags`. CI builds every target and publishes them.
 
 **Open** with `flick toggle web`. `open`, `toggle`, and `reload` start the daemon if it isn't running.
 
@@ -97,10 +99,13 @@ flick.bind("hyper+g", "web")      -- macOS. same as hotkey above
 
 **Keys.** Defaults: arrows, page up/down, `cmd-up`, `cmd-down`, escape.
 `down` `up` `page_down` `page_up` `first` `last` `close` `toggle_preview` `clear` `reload` `noop`
+`preview_down` `preview_up` `preview_page_down` `preview_page_up` `preview_top` `preview_bottom` scroll the pane, even while typing
 
 `hyper` is cmd+ctrl+alt. `meh` is ctrl+alt+shift. `cmd`, `super`, and `win` are one key.
 
-Override keys: `hotkey` `preview` `footer` `wrap` `window` `theme` `prompt` `placeholder`.
+Override keys: `hotkey` `preview` `footer` `wrap` `window` `theme` `prompt` `placeholder` `keys` `input`.
+
+**Preview.** `preview = { position = "side", width = 0.42, height = 0.72, scroll = true, visible = true }`. `"above"` stacks the pane over the input at `height` of the whole panel, shrinking if needed to fit a growing composer. This height also applies without a list. `scroll` defaults to on when above, off beside. Visibility inherits from the global config in all modes; use `pickers.agent.preview.visible = true` to opt in when previews are globally hidden. In a picker declaration, geometry goes in `preview_window`; `preview` is the callback.
 
 ### Picker
 
@@ -133,8 +138,32 @@ flick.picker("name", {
     return { title = "…", text = "…", image = "/path.png", mono = false,
              meta = { { "kind", "bookmark" } } }
   end,
+  -- markdown = "…" wins over text. Parsed once per string.
+
+  keys = { ["ctrl-n"] = "preview_down" },   -- over the global keys, this picker only
 })
 ```
+
+No `items`, `sources`, or `query`: no list. The panel is header, pane, input. `preview(nil, ctx)` fills the pane on open and on `ctx:refresh()`. The pane opens scrolled to the bottom.
+
+```lua
+flick.picker("agent", {
+  preview_window = { position = "above", height = 0.72, scroll = true, visible = true },
+  header = function(ctx) return { title = "pi", subtitle = ctx.arg } end,  -- or a string
+  preview = function(_, ctx) return { markdown = read(ctx.arg) } end,
+  input = { mode = "compose", newline = "shift-enter", placeholder = "Reply…", max_lines = 6 },
+  keys = { ["ctrl-n"] = "preview_down", ["ctrl-p"] = "preview_up" },
+  actions = {
+    enter = function(_, ctx)
+      flick.spawn({ "rex", "send", "-b", ctx.arg }, { input = flick.bracketed_paste(ctx.input) .. "\r" })
+    end,
+  },
+})
+```
+
+Compose mode keeps typing in Rust: no Lua per key. `newline` inserts a line, Enter runs `enter` once with the whole text in `ctx.input`. Empty Enter does nothing. Paste keeps newlines. `flick open agent <id>` leaves the box empty and sets `ctx.arg`. While the box has text, another open of the same picker is ignored.
+
+The header sits above the pane and does not scroll. It runs on open and on `ctx:refresh()`.
 
 Titles are fuzzy-matched, fzf syntax. `match` matches something other than the title.
 
@@ -142,7 +171,7 @@ The UI reads `title`, `subtitle`, `icon` (image path, emoji, or a glyph), and `b
 
 No `enter` action: flick opens `url` or `path`, or spawns `cmd`.
 
-The popup hides after an action, unless you call `ctx:keep_open()`, `ctx:set_query(q)`, `ctx:refresh()`, or `ctx:open("picker", q)`. Also `ctx.query`, `ctx.key`, `ctx.picker`.
+The popup hides after an action, unless you call `ctx:keep_open()`, `ctx:set_query(q)`, `ctx:refresh()`, or `ctx:open("picker", q)`. Also `ctx.query`, `ctx.input` (the same text), `ctx.arg` (from `flick open`), `ctx.key`, `ctx.picker`.
 
 ### Helpers
 
@@ -151,7 +180,8 @@ The popup hides after an action, unless you call `ctx:keep_open()`, `ctx:set_que
 | `flick.os` | `"macos"` or `"linux"` |
 | `flick.home` `config_dir` `cache_dir` | |
 | `flick.open(target, {app=, new=, background=, args=})` | macOS `open`. Linux: `xdg-open`, or run `app` with `args` |
-| `flick.spawn(cmd, {cwd=, env=})` | a string runs in `sh -c`. a table is argv |
+| `flick.spawn(cmd, {input=, cwd=, env=})` | a string runs in `sh -c`. a table is argv. `input` goes to stdin |
+| `flick.bracketed_paste(text)` | `ESC[200~ text ESC[201~`, so a terminal reads newlines as data. No trailing CR |
 | `flick.run(cmd, {input=, cwd=, env=})` | `stdout, code, stderr` |
 | `flick.osascript(src)` | macOS |
 | `flick.sqlite(path, sql, params)` | rows. snapshots first, so a locked browser DB works |
@@ -172,12 +202,37 @@ On Linux those call `xdg-open`, `wl-copy` / `wl-paste` (or `xclip`), and `notify
 | | |
 |---|---|
 | `flick` | run the daemon |
-| `flick open <picker> [query]` | show |
+| `flick open <picker> [arg]` | show. a filter picker types `arg`; a compose picker gets it as `ctx.arg` |
 | `flick toggle <picker>` | show, or hide if it is showing |
 | `flick hide` | |
 | `flick reload` | reread config |
 | `flick list` | picker names |
 | `flick quit` | stop. a login service does not restart a clean exit |
+| `flick agent ...` | see Agents |
+
+---
+
+## Agents
+
+Reply to coding agents running in [Rex](https://www.superlogical.com/rex/docs/installation) from a popup. When an agent finishes or asks something, flick opens with its last reply. Type, Enter, and it lands in the agent's terminal as one message.
+
+```sh
+flick agent install pi              # this machine
+flick agent install pi --host hp    # any `rex hosts` label, over rex cp
+flick agent watch                   # where flick runs; one per host: flick agent watch hp
+```
+
+```lua
+require("agent").setup()            -- init.lua
+```
+
+- The hook (`~/.pi/agent/extensions/flick.ts`) writes the last reply to `~/.cache/flick/agents/` on the agent's machine. Nothing outside a Rex terminal.
+- The watcher is a Rex script. It runs where flick runs, hears done, error, and blocked (permission, question), copies the hook's file over with `rex cp`, and runs `flick open agent <key>`.
+- Enter sends a Rex paste event, then Enter. Rex adds bracketed paste when the agent asked for it.
+- At login: `flick agent service local hp` runs one watcher per host, restarted when a host drops. systemd on Linux, launchd on macOS. `--remove` undoes it.
+- rex is found through `FLICK_REX`, then `REX_BIN_DIR` (set in Rex terminals), then `PATH`. `service` saves the path, so on macOS run it from a Rex terminal.
+
+Only pi has a hook so far.
 
 ---
 

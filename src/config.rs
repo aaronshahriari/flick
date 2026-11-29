@@ -105,18 +105,67 @@ impl Default for WindowCfg {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PanePosition {
+    /// Beside the list (today's preview).
+    Side,
+    /// Stacked over the input.
+    Above,
+}
+
 #[derive(Clone, Debug)]
 pub struct PreviewCfg {
-    /// Fraction of the window width the preview pane takes.
+    pub position: PanePosition,
+    /// Side: fraction of the panel width the pane takes.
     pub width: f32,
+    /// Above: fraction of the panel height the pane takes.
+    pub height: f32,
+    /// None: scroll when stacked above, clip when beside the list.
+    pub scroll: Option<bool>,
     pub visible: bool,
+}
+
+impl PreviewCfg {
+    pub fn scrolls(&self) -> bool {
+        self.scroll.unwrap_or(self.position == PanePosition::Above)
+    }
 }
 
 impl Default for PreviewCfg {
     fn default() -> Self {
         Self {
+            position: PanePosition::Side,
             width: 0.45,
+            height: 0.72,
+            scroll: None,
             visible: true,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum InputMode {
+    /// One line; each keystroke filters the list (and calls `query()`).
+    Filter,
+    /// A multi-line box that stays in Rust until Enter submits it.
+    Compose,
+}
+
+#[derive(Clone, Debug)]
+pub struct InputCfg {
+    pub mode: InputMode,
+    /// Normalized key that inserts a newline in compose mode.
+    pub newline: String,
+    /// Compose: the box grows to this many lines, then scrolls.
+    pub max_lines: u32,
+}
+
+impl Default for InputCfg {
+    fn default() -> Self {
+        Self {
+            mode: InputMode::Filter,
+            newline: "shift-enter".into(),
+            max_lines: 6,
         }
     }
 }
@@ -134,6 +183,12 @@ pub enum Builtin {
     TogglePreview,
     ClearQuery,
     Reload,
+    PreviewDown,
+    PreviewUp,
+    PreviewPageDown,
+    PreviewPageUp,
+    PreviewTop,
+    PreviewBottom,
     Noop,
 }
 
@@ -150,6 +205,12 @@ impl Builtin {
             "toggle_preview" => Self::TogglePreview,
             "clear" | "clear_query" => Self::ClearQuery,
             "reload" => Self::Reload,
+            "preview_down" => Self::PreviewDown,
+            "preview_up" => Self::PreviewUp,
+            "preview_page_down" => Self::PreviewPageDown,
+            "preview_page_up" => Self::PreviewPageUp,
+            "preview_top" => Self::PreviewTop,
+            "preview_bottom" => Self::PreviewBottom,
             "noop" | "none" => Self::Noop,
             _ => return None,
         })
@@ -210,6 +271,11 @@ pub struct PickerSpec {
     pub query_rows_on_top: bool,
     pub actions: Vec<ActionSpec>,
     pub has_preview: bool,
+    /// `header` is set: a fixed strip above the pane, filled on open/refresh.
+    pub has_header: bool,
+    pub input: InputCfg,
+    /// Wins over the global keys while this picker is open.
+    pub keys: HashMap<String, Builtin>,
     pub window: WindowCfg,
     pub theme: Theme,
     pub preview: PreviewCfg,
@@ -222,6 +288,15 @@ pub struct PickerSpec {
 impl PickerSpec {
     pub fn action(&self, key: &str) -> Option<&ActionSpec> {
         self.actions.iter().find(|a| a.key == key)
+    }
+
+    pub fn compose(&self) -> bool {
+        self.input.mode == InputMode::Compose
+    }
+
+    /// A list to filter. Compose mode never shows one: typing doesn't filter.
+    pub fn has_list(&self) -> bool {
+        !self.compose() && (!self.sources.is_empty() || self.has_query_fn)
     }
 }
 

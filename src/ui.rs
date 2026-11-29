@@ -2,17 +2,20 @@
 //! optional preview pane and a footer of action hints. All behaviour comes
 //! from the Lua config; this file only knows how to draw and route keys.
 
-use crate::config::{Builtin, Config, PickerSpec, Refresh, SubtitleMode, Theme};
+use crate::config::{Builtin, Config, PanePosition, PickerSpec, Refresh, SubtitleMode, Theme};
 use crate::ipc::Command;
 use crate::lua::LuaHandle;
+use crate::markdown::{self, text_run};
 use crate::matcher::Matcher;
 use crate::model::*;
 use crate::platform::{self, Hotkeys};
 use gpui::{
-    AnyWindowHandle, App, Context, FocusHandle, FontWeight, HighlightStyle, KeyDownEvent,
-    ObjectFit, ScrollStrategy, SharedString, StyledText, Subscription, UniformListScrollHandle,
-    Window, div, img, prelude::*, px, relative, uniform_list,
+    AnyElement, AnyWindowHandle, App, Context, FocusHandle, FontWeight, HighlightStyle,
+    KeyDownEvent, ObjectFit, ScrollHandle, ScrollStrategy, SharedString, StyledText,
+    Subscription, UniformListScrollHandle, Window, div, img, point, prelude::*, px,
+    relative, uniform_list, canvas,
 };
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
@@ -24,6 +27,16 @@ const FOOTER_HEIGHT: f32 = 30.;
 
 fn input_height(theme: &Theme) -> f32 {
     theme.input_font_size * 3.0
+}
+
+/// GPUI's default line height is phi times the font size; one
+/// `preview_down` moves the pane by one body line.
+fn pane_line(theme: &Theme) -> f32 {
+    theme.font_size * 1.618
+}
+
+fn compose_line(theme: &Theme) -> f32 {
+    theme.font_size * 1.5
 }
 
 /// Panel height that shows exactly `rows` result rows: outer border, input,
@@ -40,6 +53,12 @@ pub fn height_for_rows(theme: &Theme, footer: bool, rows: u32) -> f32 {
 enum RowRef {
     Source(u32, u32),
     Dynamic(u32),
+}
+
+/// A preview as drawn: the Lua table plus its markdown, parsed once.
+struct Shown {
+    p: Preview,
+    md: Option<Rc<markdown::Doc>>,
 }
 
 #[derive(Default)]
@@ -70,7 +89,20 @@ pub struct Launcher {
     scroll: UniformListScrollHandle,
     matcher: Matcher,
     preview_visible: bool,
-    previews: HashMap<ItemRef, Option<Preview>>,
+    previews: HashMap<ItemRef, Option<Rc<Shown>>>,
+    /// `flick open <picker> <arg>`, handed to Lua as `ctx.arg`.
+    arg: Option<String>,
+    header: Option<Header>,
+    /// The pane's content when the picker has no list (one preview, no item).
+    pane: Option<Rc<Shown>>,
+    pane_scroll: ScrollHandle,
+    compose_scroll: ScrollHandle,
+    /// Reveal the actual laid-out caret after an edit, not the whole paragraph.
+    compose_reveal: Rc<Cell<bool>>,
+    /// The last markdown string parsed, so the same string is never parsed twice.
+    md_cache: Option<(String, Rc<markdown::Doc>)>,
+    /// Compose: Enter was sent and Lua hasn't answered yet.
+    submitting: bool,
     error: Option<String>,
     hotkeys: Hotkeys,
     pending_open: Option<(String, Option<String>)>,
@@ -104,6 +136,14 @@ impl Launcher {
             matcher: Matcher::new(),
             preview_visible: true,
             previews: HashMap::new(),
+            arg: None,
+            header: None,
+            pane: None,
+            pane_scroll: ScrollHandle::new(),
+            compose_scroll: ScrollHandle::new(),
+            compose_reveal: Rc::new(Cell::new(false)),
+            md_cache: None,
+            submitting: false,
             error: None,
             hotkeys: Hotkeys::new(),
             pending_open: None,
@@ -219,10 +259,7 @@ impl Launcher {
                         this.open(&p, q, cx);
                     } else if this.visible {
                         // Re-open the current picker against the new config.
-                        if let Some(name) = this.picker.as_ref().map(|p| p.name.clone()) {
-                            let q = this.query.clone();
-                            this.open(&name, Some(q), cx);
-                        }
+                        this.reopen(cx);
                     }
                     cx.notify();
                 }
@@ -237,41 +274,98 @@ impl Launcher {
         .detach();
     }
 
+    /// `flick open <picker> [arg]`. A filter picker types `arg` into the box.
+    /// A compose picker starts empty and gets `arg` as `ctx.arg`; while its
+    /// draft is non-empty, a second open of it is ignored.
     pub fn open(
         &mut self,
         name: &str,
-        query: Option<String>,
+        arg: Option<String>,
         cx: &mut Context<Self>,
     ) -> String {
         let Some(config) = self.config.clone() else {
-            self.pending_open = Some((name.to_string(), query));
+            self.pending_open = Some((name.to_string(), arg));
             return "ok (config still loading)".into();
         };
         let Some(spec) = config.picker(name).cloned() else {
             return format!("err no picker named {name:?}");
         };
-        let spec = Rc::new(spec);
+        let showing = self.visible && self.picker.as_ref().is_some_and(|p| p.name == spec.name);
+        if spec.compose() && showing && !self.query.is_empty() {
+            crate::log(&format!("{name}: draft in progress, ignoring open"));
+            return "ok".into();
+        }
+        let query = if spec.compose() {
+            String::new()
+        } else {
+            arg.clone().unwrap_or_default()
+        };
+        let cursor = query.len();
+        self.show_picker(Rc::new(spec), query, cursor, arg, cx);
+        "ok".into()
+    }
+
+    /// Run the current picker again (config reload, `ctx:refresh()`), keeping
+    /// the text, the cursor and `ctx.arg`.
+    fn reopen(&mut self, cx: &mut Context<Self>) {
+        let Some(config) = self.config.clone() else { return };
+        let Some(name) = self.picker.as_ref().map(|p| p.name.clone()) else { return };
+        let Some(spec) = config.picker(&name).cloned() else {
+            self.hide(cx);
+            return;
+        };
+        let (query, cursor, arg) = (self.query.clone(), self.cursor, self.arg.clone());
+        self.show_picker(Rc::new(spec), query, cursor, arg, cx);
+    }
+
+    fn show_picker(
+        &mut self,
+        spec: Rc<PickerSpec>,
+        query: String,
+        cursor: usize,
+        arg: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        // Same picker, same arg: keep the header and pane up until the new
+        // ones arrive, so a refresh doesn't flash.
+        let same = self.visible
+            && self.picker.as_ref().is_some_and(|p| p.name == spec.name)
+            && self.arg == arg;
+        if !same {
+            self.header = None;
+            self.pane = None;
+        }
 
         self.session += 1;
         self.picker = Some(spec.clone());
-        self.query = query.unwrap_or_default();
-        self.cursor = self.query.len();
+        self.query = query;
+        self.cursor = clamp_cursor(&self.query, cursor);
+        self.arg = arg;
         self.selected = 0;
         self.dynamic = QueryResult::default();
+        self.rows.clear();
+        self.total = 0;
         self.preview_visible = spec.preview.visible;
         self.error = None;
+        self.submitting = false;
 
-        // Show whatever we have cached right away, then refresh what's stale.
-        let data = self.data.entry(spec.name.clone()).or_default();
-        let n = spec.sources.len();
-        data.sources.resize(n, None);
-        data.loaded_at.resize(n, None);
-        data.loaded_session.resize(n, 0);
-        data.loading.resize(n, false);
-        self.ensure_sources(cx);
+        if spec.has_list() {
+            // Show whatever we have cached right away, then refresh what's stale.
+            let data = self.data.entry(spec.name.clone()).or_default();
+            let n = spec.sources.len();
+            data.sources.resize(n, None);
+            data.loaded_at.resize(n, None);
+            data.loaded_session.resize(n, 0);
+            data.loading.resize(n, false);
+            self.ensure_sources(cx);
 
-        self.refilter(cx);
-        self.run_query(cx);
+            self.refilter(cx);
+            self.run_query(cx);
+        } else {
+            self.request_pane(cx);
+        }
+        self.request_header(cx);
+        self.reveal_cursor();
 
         self.visible = true;
         // The window may be mid-update (we're often called from its key
@@ -283,7 +377,6 @@ impl Launcher {
         };
         cx.defer(move |cx| platform::show(&launcher, request, cx));
         cx.notify();
-        "ok".into()
     }
 
     pub fn hide(&mut self, cx: &mut Context<Self>) {
@@ -291,6 +384,7 @@ impl Launcher {
             return;
         }
         self.visible = false;
+        self.query_seq += 1; // Invalidate queries even before another picker opens.
         let window = self.window;
         if !platform::KEEPS_WINDOW {
             self.window = None;
@@ -300,6 +394,10 @@ impl Launcher {
         self.query.clear();
         self.cursor = 0;
         self.selected = 0;
+        self.arg = None;
+        self.header = None;
+        self.pane = None;
+        self.submitting = false;
         self.error = None;
         cx.notify();
     }
@@ -374,17 +472,18 @@ impl Launcher {
 
     fn run_query(&mut self, cx: &mut Context<Self>) {
         let Some(spec) = self.picker.clone() else { return };
-        if !spec.has_query_fn {
+        if !spec.has_list() || !spec.has_query_fn {
             return;
         }
         self.query_seq += 1;
         let seq = self.query_seq;
         let lua = self.lua.clone();
         let query = self.query.clone();
+        let session = self.session;
         cx.spawn(async move |this, cx| {
             let result = lua.query(spec.name.clone(), query).await;
             this.update(cx, |this, cx| {
-                if this.query_seq != seq {
+                if this.session != session || this.query_seq != seq || !this.visible {
                     return;
                 }
                 match result {
@@ -490,43 +589,129 @@ impl Launcher {
     }
 
     fn selected_item(&self) -> Option<&Item> {
+        if !self.picker.as_ref()?.has_list() {
+            return None;
+        }
         self.rows.get(self.selected).and_then(|r| self.item(*r))
     }
 
+    /// The selected row's preview. A new row starts at the top of the pane.
     fn request_preview(&mut self, cx: &mut Context<Self>) {
         let Some(spec) = self.picker.clone() else { return };
         if !spec.has_preview || !self.preview_visible {
             return;
         }
+        self.pane_scroll.set_offset(point(px(0.), px(0.)));
         let Some(r) = self.selected_item().map(|i| i.r) else { return };
         if self.previews.contains_key(&r) {
             return;
         }
         let lua = self.lua.clone();
+        let arg = self.arg.clone();
         cx.spawn(async move |this, cx| {
-            let result = lua.preview(spec.name.clone(), r).await;
+            let result = lua.preview(spec.name.clone(), Some(r), arg).await;
             this.update(cx, |this, cx| {
-                match result {
-                    Ok(p) => {
-                        this.previews.insert(r, p);
+                let shown = this.shown(result);
+                this.previews.insert(r, shown);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// A picker with no list: one preview for the whole pane, fetched on open
+    /// and on refresh only. New content opens scrolled to the bottom.
+    fn request_pane(&mut self, cx: &mut Context<Self>) {
+        let Some(spec) = self.picker.clone() else { return };
+        if !spec.has_preview || !self.preview_visible {
+            return;
+        }
+        let lua = self.lua.clone();
+        let arg = self.arg.clone();
+        let session = self.session;
+        cx.spawn(async move |this, cx| {
+            let result = lua.preview(spec.name.clone(), None, arg).await;
+            this.update(cx, |this, cx| {
+                if this.session != session {
+                    return;
+                }
+                let shown = this.shown(result);
+                let changed = match (&this.pane, &shown) {
+                    (Some(a), Some(b)) => {
+                        a.p.markdown != b.p.markdown || a.p.text != b.p.text || a.p.title != b.p.title
                     }
-                    Err(e) => {
-                        this.previews.insert(
-                            r,
-                            Some(Preview {
-                                title: Some("preview error".into()),
-                                text: Some(e),
-                                mono: true,
-                                ..Default::default()
-                            }),
-                        );
-                    }
+                    (None, None) => false,
+                    _ => true,
+                };
+                this.pane = shown;
+                if changed {
+                    this.pane_scroll.scroll_to_bottom();
                 }
                 cx.notify();
             })
             .ok();
         })
         .detach();
+    }
+
+    fn request_header(&mut self, cx: &mut Context<Self>) {
+        let Some(spec) = self.picker.clone() else { return };
+        if !spec.has_header {
+            self.header = None;
+            return;
+        }
+        let lua = self.lua.clone();
+        let arg = self.arg.clone();
+        let session = self.session;
+        cx.spawn(async move |this, cx| {
+            let result = lua.header(spec.name.clone(), arg).await;
+            this.update(cx, |this, cx| {
+                if this.session != session {
+                    return;
+                }
+                match result {
+                    Ok(h) => this.header = h,
+                    Err(e) => this.error = Some(format!("header: {e}")),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Turn a preview reply into what the pane draws. Markdown is parsed here,
+    /// once per distinct string.
+    fn shown(&mut self, result: Result<Option<Preview>, String>) -> Option<Rc<Shown>> {
+        let p = match result {
+            Ok(Some(p)) => p,
+            Ok(None) => return None,
+            Err(e) => Preview {
+                title: Some("preview error".into()),
+                text: Some(e),
+                mono: true,
+                ..Default::default()
+            },
+        };
+        let md = p.markdown.as_ref().map(|src| match &self.md_cache {
+            Some((cached, doc)) if cached == src => doc.clone(),
+            _ => {
+                let t = Instant::now();
+                let doc = Rc::new(markdown::parse(src));
+                let took = t.elapsed();
+                if took.as_millis() >= 4 {
+                    crate::log(&format!(
+                        "markdown: {} bytes, {} blocks, parsed in {took:.1?}",
+                        src.len(),
+                        doc.blocks.len()
+                    ));
+                }
+                self.md_cache = Some((src.clone(), doc.clone()));
+                doc
+            }
+        });
+        Some(Rc::new(Shown { p, md }))
     }
 
     fn select(&mut self, ix: usize, cx: &mut Context<Self>) {
@@ -544,14 +729,16 @@ impl Launcher {
         let Some(spec) = self.picker.clone() else { return };
         let item = self.selected_item().map(|i| i.r);
         let query = self.query.clone();
+        let arg = self.arg.clone();
         let lua = self.lua.clone();
         let session = self.session;
         cx.spawn(async move |this, cx| {
-            let result = lua.action(spec.name.clone(), key, item, query).await;
+            let result = lua.action(spec.name.clone(), key, item, query, arg).await;
             this.update(cx, |this, cx| {
                 if this.session != session {
                     return;
                 }
+                this.submitting = false;
                 match result {
                     Ok(out) => {
                         if let Some((p, q)) = out.open_picker {
@@ -564,8 +751,7 @@ impl Launcher {
                         if out.refresh {
                             this.data.remove(&spec.name);
                             this.previews.clear();
-                            let q = this.query.clone();
-                            this.open(&spec.name, Some(q), cx);
+                            this.reopen(cx);
                         }
                         if !out.keep_open {
                             this.hide(cx);
@@ -585,11 +771,14 @@ impl Launcher {
 
     fn set_query(&mut self, q: String, cx: &mut Context<Self>) {
         self.query = q;
-        self.cursor = self.cursor.min(self.query.len());
-        while !self.query.is_char_boundary(self.cursor) {
-            self.cursor -= 1;
-        }
+        self.cursor = clamp_cursor(&self.query, self.cursor);
         self.error = None;
+        if !self.picker.as_ref().is_some_and(|p| p.has_list()) {
+            // No list (compose mode): typing never reaches Lua.
+            self.reveal_cursor();
+            cx.notify();
+            return;
+        }
         self.ensure_sources(cx);
         self.refilter(cx);
         self.run_query(cx);
@@ -603,20 +792,74 @@ impl Launcher {
         let ks = &ev.keystroke;
         let key = crate::lua::normalize_key(&ks.unparse());
         cx.stop_propagation();
+        let compose = spec.compose();
 
+        // Before actions: shift-enter isn't enter, and would be dropped.
+        if compose && key == spec.input.newline {
+            let (mut q, c) = (self.query.clone(), self.cursor);
+            q.insert(c, '\n');
+            self.apply_edit(q, c + 1, cx);
+            return;
+        }
+        if let Some(b) = spec.keys.get(&key) {
+            self.builtin(*b, cx);
+            return;
+        }
         if key == "enter" || spec.action(&key).is_some() {
+            if compose && key == "enter" {
+                // Empty Enter neither submits nor closes; one submit at a time.
+                if self.query.trim().is_empty() || self.submitting {
+                    return;
+                }
+                self.submitting = true;
+            }
             self.run_action(key, cx);
+            return;
+        }
+        // Compose: editing keys (arrows move the cursor) win over the
+        // global list keys. Filter: the global keys win, as before.
+        if compose
+            && let Some((q, c)) = self.edit_key(&key, true, cx)
+        {
+            self.apply_edit(q, c, cx);
             return;
         }
         if let Some(b) = config.keys.get(&key) {
             self.builtin(*b, cx);
             return;
         }
+        if !compose
+            && let Some((q, c)) = self.edit_key(&key, false, cx)
+        {
+            self.apply_edit(q, c, cx);
+            return;
+        }
 
         let m = &ks.modifiers;
+        if m.control || m.platform || m.function {
+            return;
+        }
+        match &ks.key_char {
+            Some(ch) if !ch.chars().any(char::is_control) => {
+                let (mut q, c) = (self.query.clone(), self.cursor);
+                q.insert_str(c, ch);
+                self.apply_edit(q, c + ch.len(), cx);
+            }
+            _ => {}
+        }
+    }
+
+    /// The text-editing keys. `None` if `key` isn't one of them. In compose
+    /// mode line keys work on the current line and paste keeps newlines.
+    fn edit_key(&self, key: &str, compose: bool, cx: &mut Context<Self>) -> Option<(String, usize)> {
         let mut q = self.query.clone();
         let mut c = self.cursor;
-        match key.as_str() {
+        let (start, end) = if compose {
+            (line_start(&q, c), line_end(&q, c))
+        } else {
+            (0, q.len())
+        };
+        match key {
             "backspace" | "ctrl-h" | "shift-backspace" => {
                 if let Some(prev) = prev_boundary(&q, c) {
                     q.replace_range(prev..c, "");
@@ -634,42 +877,61 @@ impl Launcher {
                 c = start;
             }
             "cmd-backspace" | "ctrl-u" => {
-                q.replace_range(..c, "");
-                c = 0;
+                q.replace_range(start..c, "");
+                c = start;
             }
-            "ctrl-k" => q.truncate(c),
+            "ctrl-k" => {
+                // At the end of a line, join the next one.
+                let end = if compose && c == end { next_boundary(&q, c).unwrap_or(c) } else { end };
+                q.replace_range(c..end, "");
+            }
             "left" | "ctrl-b" => c = prev_boundary(&q, c).unwrap_or(c),
             "right" | "ctrl-f" => c = next_boundary(&q, c).unwrap_or(c),
             "alt-left" => c = word_start(&q, c),
             "alt-right" => c = word_end(&q, c),
-            "home" | "cmd-left" | "ctrl-a" => c = 0,
-            "end" | "cmd-right" | "ctrl-e" => c = q.len(),
+            "home" | "cmd-left" | "ctrl-a" => c = start,
+            "end" | "cmd-right" | "ctrl-e" => c = end,
+            "up" if compose => c = line_up(&q, c),
+            "down" if compose => c = line_down(&q, c),
             "cmd-v" | "ctrl-v" | "shift-insert" => {
                 if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) {
-                    let text = text.replace(['\n', '\r', '\t'], " ");
+                    let text = if compose {
+                        text.replace("\r\n", "\n").replace('\r', "\n")
+                    } else {
+                        text.replace(['\n', '\r', '\t'], " ")
+                    };
                     q.insert_str(c, &text);
                     c += text.len();
                 }
             }
-            _ => {
-                if m.control || m.platform || m.function {
-                    return;
-                }
-                match &ks.key_char {
-                    Some(ch) if !ch.chars().any(char::is_control) => {
-                        q.insert_str(c, ch);
-                        c += ch.len();
-                    }
-                    _ => return,
-                }
-            }
+            _ => return None,
         }
+        Some((q, c))
+    }
+
+    fn apply_edit(&mut self, q: String, c: usize, cx: &mut Context<Self>) {
         self.cursor = c;
         if q != self.query {
             self.set_query(q, cx);
         } else {
+            self.reveal_cursor();
             cx.notify();
         }
+    }
+
+    /// Text layout is only available after prepaint. The composer uses it to
+    /// reveal the caret on the next frame, including inside wrapped paragraphs.
+    fn reveal_cursor(&self) {
+        if self.picker.as_ref().is_some_and(|p| p.compose()) {
+            self.compose_reveal.set(true);
+        }
+    }
+
+    /// Move the pane by `dy` px; down is negative. GPUI clamps it on paint.
+    fn scroll_pane(&mut self, dy: f32, cx: &mut Context<Self>) {
+        let o = self.pane_scroll.offset();
+        self.pane_scroll.set_offset(point(o.x, o.y + px(dy)));
+        cx.notify();
     }
 
     fn builtin(&mut self, b: Builtin, cx: &mut Context<Self>) {
@@ -680,6 +942,8 @@ impl Launcher {
             .unwrap_or(8);
         let n = self.rows.len();
         let wrap = self.picker.as_ref().is_none_or(|p| p.wrap);
+        let line = pane_line(&self.theme());
+        let pane_page = (self.pane_scroll.bounds().size.height / px(1.) - line).max(line);
         match b {
             Builtin::Down if n > 0 => {
                 let next = if wrap { (self.selected + 1) % n } else { self.selected + 1 };
@@ -696,11 +960,27 @@ impl Launcher {
             Builtin::Close => self.hide(cx),
             Builtin::TogglePreview => {
                 self.preview_visible = !self.preview_visible;
-                self.request_preview(cx);
+                if self.picker.as_ref().is_some_and(|p| p.has_list()) {
+                    self.request_preview(cx);
+                } else if self.pane.is_none() {
+                    self.request_pane(cx);
+                }
                 cx.notify();
             }
             Builtin::ClearQuery => self.set_query(String::new(), cx),
             Builtin::Reload => self.reload(cx),
+            Builtin::PreviewDown => self.scroll_pane(-line, cx),
+            Builtin::PreviewUp => self.scroll_pane(line, cx),
+            Builtin::PreviewPageDown => self.scroll_pane(-pane_page, cx),
+            Builtin::PreviewPageUp => self.scroll_pane(pane_page, cx),
+            Builtin::PreviewTop => {
+                self.pane_scroll.set_offset(point(px(0.), px(0.)));
+                cx.notify();
+            }
+            Builtin::PreviewBottom => {
+                self.pane_scroll.scroll_to_bottom();
+                cx.notify();
+            }
             _ => {}
         }
     }
@@ -728,8 +1008,12 @@ impl Launcher {
         out
     }
 
-    fn render_input(&self, theme: &Theme) -> impl IntoElement {
+    fn render_input(&self, theme: &Theme, cx: &Context<Self>) -> AnyElement {
+        if let Some(spec) = self.picker.as_ref().filter(|p| p.compose()) {
+            return self.render_compose(theme, spec, cx).into_any_element();
+        }
         let spec = self.picker.as_ref();
+        let has_list = spec.is_some_and(|p| p.has_list());
         let prompt = spec.map(|p| p.prompt.clone()).unwrap_or_default();
         let loading = spec
             .and_then(|p| self.data.get(&p.name))
@@ -777,81 +1061,233 @@ impl Launcher {
                     .child(prompt),
             )
             .child(div().flex_1().min_w_0().overflow_hidden().child(text))
+            .when(has_list, |d| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .text_size(px(theme.font_size - 2.))
+                        .text_color(theme.muted)
+                        .child(format!(
+                            "{}{}/{}",
+                            if loading { "… " } else { "" },
+                            self.rows.len(),
+                            self.total + self.dynamic.items.len()
+                        )),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// A capped, scrollable text layout. The cursor is a block over the
+    /// character under it; its measured position determines scroll reveal.
+    fn render_compose(&self, theme: &Theme, spec: &PickerSpec, cx: &Context<Self>) -> impl IntoElement {
+        let lh = compose_line(theme);
+        let font = gpui::font(theme.font.clone());
+        let plain = |len: usize, color| text_run(len, font.clone(), color, None);
+        let block = |len: usize| text_run(len, font.clone(), theme.background, Some(theme.accent));
+        let (text, under) = compose_display(&self.query, self.cursor, &spec.placeholder);
+        let at = self.cursor;
+        let mut runs = Vec::new();
+        if at > 0 {
+            runs.push(plain(at, theme.foreground));
+        }
+        runs.push(block(under));
+        let after = text.len() - at - under;
+        if after > 0 {
+            let color = if self.query.is_empty() { theme.muted } else { theme.foreground };
+            runs.push(plain(after, color));
+        }
+        let text = StyledText::new(text).with_runs(runs);
+        let layout = text.layout().clone();
+        let scroll = self.compose_scroll.clone();
+        let reveal = self.compose_reveal.clone();
+        let entity = cx.entity().downgrade();
+        let session = self.session;
+        let cursor = self.cursor;
+        let lines = div()
+            .id("compose")
+            .flex_1()
+            .min_w_0()
+            .max_h(px(lh * spec.input.max_lines as f32))
+            .overflow_y_scroll()
+            .track_scroll(&self.compose_scroll)
+            .line_height(px(lh))
+            .child(
+                // Flex keeps StyledText as a measured element rather than
+                // folding it into gpui-ce's parent-owned inline fragments.
+                div().relative().w_full().flex().flex_col().child(text).child(
+                    canvas(|_, _, _| (), move |_, _, _, cx| {
+                        if !reveal.replace(false) {
+                            return;
+                        }
+                        let Some(caret) = layout.position_for_index(at) else { return };
+                        let viewport = scroll.bounds();
+                        let offset = scroll.offset();
+                        let y = caret_scroll_offset(
+                            offset.y / px(1.), viewport.top() / px(1.),
+                            viewport.size.height / px(1.), caret.y / px(1.), lh,
+                        );
+                        if (y - offset.y / px(1.)).abs() > 0.5 {
+                            // Offsets changed after prepaint take effect next frame.
+                            // Do not move a newer session or a subsequently edited caret.
+                            cx.defer(move |cx| {
+                                entity.update(cx, |this, cx| {
+                                    if this.session == session && this.cursor == cursor && this.visible {
+                                        this.compose_scroll.set_offset(point(offset.x, px(y)));
+                                        cx.notify();
+                                    }
+                                }).ok();
+                            });
+                        }
+                    }).absolute().size_full(),
+                ),
+            );
+
+        let pad_y = ((input_height(theme) - lh) / 2.).max(6.);
+        div()
+            .flex()
+            .flex_none()
+            .items_start()
+            .gap(px(10.))
+            .px(px(theme.padding + 4.))
+            .py(px(pad_y))
+            .text_size(px(theme.font_size))
             .child(
                 div()
                     .flex_none()
-                    .text_size(px(theme.font_size - 2.))
-                    .text_color(theme.muted)
-                    .child(format!(
-                        "{}{}/{}",
-                        if loading { "… " } else { "" },
-                        self.rows.len(),
-                        self.total + self.dynamic.items.len()
-                    )),
+                    .line_height(px(lh))
+                    .text_color(theme.accent)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(spec.prompt.clone()),
             )
+            .child(lines)
     }
 
-    fn render_preview(&self, theme: &Theme, spec: &PickerSpec) -> Option<impl IntoElement> {
+    fn render_header(&self, theme: &Theme) -> Option<impl IntoElement> {
+        let h = self.header.as_ref()?;
+        Some(
+            div()
+                .flex()
+                .flex_none()
+                .flex_col()
+                .px(px(theme.padding + 4.))
+                .py(px(8.))
+                .border_b(px(theme.border_width))
+                .border_color(theme.border)
+                .child(
+                    div()
+                        .truncate()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(h.title.clone()),
+                )
+                .children(h.subtitle.clone().map(|s| {
+                    div()
+                        .truncate()
+                        .text_size(px(theme.font_size - 2.))
+                        .text_color(theme.muted)
+                        .child(s)
+                })),
+        )
+    }
+
+    /// The preview pane, beside the list or stacked over the input. With a
+    /// list it shows the selected row; without one, the picker's one preview.
+    fn render_pane(&self, theme: &Theme, spec: &PickerSpec, stacked: bool) -> Option<AnyElement> {
         if !spec.has_preview || !self.preview_visible {
             return None;
         }
-        let pane_w = spec.window.width * spec.preview.width - theme.padding * 2.;
-        let preview = self
-            .selected_item()
-            .and_then(|i| self.previews.get(&i.r))
-            .cloned()
-            .flatten();
+        let shown = if spec.has_list() {
+            self.selected_item()
+                .and_then(|i| self.previews.get(&i.r))
+                .cloned()
+                .flatten()
+        } else {
+            self.pane.clone()
+        };
+        let pane_w = if stacked {
+            spec.window.width
+        } else {
+            spec.window.width * spec.preview.width
+        } - theme.padding * 2.;
 
-        let mut pane = div()
-            .flex_none()
-            .w(relative(spec.preview.width))
-            .h_full()
-            .border_l(px(theme.border_width))
-            .border_color(theme.border)
-            .bg(theme.preview_background)
-            .p(px(theme.padding))
-            .flex()
-            .flex_col()
-            .gap(px(8.))
-            .overflow_hidden();
-
-        if let Some(p) = preview {
-            if let Some(path) = p.image {
-                pane = pane.child(
-                    img(path)
+        let mut content = div().flex_none().w_full().flex().flex_col().gap(px(8.));
+        if let Some(shown) = shown {
+            let p = &shown.p;
+            if let Some(path) = &p.image {
+                content = content.child(
+                    img(path.clone())
                         .w(px(pane_w))
                         .h(px(pane_w * 0.625))
                         .object_fit(ObjectFit::Contain)
                         .rounded(px(6.)),
                 );
             }
-            if let Some(t) = p.title {
-                pane = pane.child(
+            if let Some(t) = &p.title {
+                content = content.child(
                     div()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.foreground)
-                        .child(t),
+                        .child(t.clone()),
                 );
             }
-            if let Some(t) = p.text {
+            if let Some(doc) = &shown.md {
+                content = content.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .text_color(theme.foreground)
+                        .children(markdown::render(doc, theme)),
+                );
+            } else if let Some(t) = &p.text {
                 let mut d = div().text_color(theme.foreground).text_size(px(theme.font_size - 1.));
                 if p.mono {
                     d = d.font_family(theme.mono_font.clone());
                 }
-                pane = pane.child(d.child(t));
+                content = content.child(d.child(t.clone()));
             }
-            for (k, v) in p.meta {
-                pane = pane.child(
+            for (k, v) in &p.meta {
+                content = content.child(
                     div()
                         .flex()
                         .gap(px(8.))
                         .text_size(px(theme.font_size - 2.))
-                        .child(div().flex_none().text_color(theme.muted).child(k))
-                        .child(div().min_w_0().text_color(theme.foreground).child(v)),
+                        .child(div().flex_none().text_color(theme.muted).child(k.clone()))
+                        .child(div().min_w_0().text_color(theme.foreground).child(v.clone())),
                 );
             }
         }
-        Some(pane)
+
+        let mut pane = div()
+            .bg(theme.preview_background)
+            .p(px(theme.padding))
+            .flex()
+            .flex_col()
+            .min_h_0()
+            .min_w_0();
+        pane = if stacked {
+            // A fraction of the whole panel, regardless of whether a list
+            // follows. Default flex-shrink leaves room for a growing composer.
+            pane.w_full()
+                .flex_basis(relative(spec.preview.height))
+                .border_b(px(theme.border_width))
+                .border_color(theme.border)
+        } else {
+            pane.flex_none()
+                .w(relative(spec.preview.width))
+                .h_full()
+                .border_l(px(theme.border_width))
+                .border_color(theme.border)
+        };
+        Some(if spec.preview.scrolls() {
+            pane.id("pane")
+                .overflow_y_scroll()
+                .track_scroll(&self.pane_scroll)
+                .child(content)
+                .into_any_element()
+        } else {
+            pane.overflow_hidden().child(content).into_any_element()
+        })
     }
 
     fn render_footer(&self, theme: &Theme, spec: &PickerSpec) -> impl IntoElement {
@@ -936,42 +1372,24 @@ impl Launcher {
     fn render_panel(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = self.theme();
         let spec = self.picker.clone();
+        let has_list = spec.as_ref().is_none_or(|p| p.has_list());
+        // Without a list there's nothing to sit beside, so the pane stacks.
+        let stacked = spec
+            .as_ref()
+            .is_some_and(|p| p.preview.position == PanePosition::Above || !p.has_list());
 
-        let list = uniform_list(
-            "rows",
-            self.rows.len(),
-            cx.processor(|this, range, _window, cx| this.render_rows(range, cx)),
-        )
-        .track_scroll(platform::scroll_handle(&self.scroll))
-        .flex_1()
-        .h_full()
-        .py(px(LIST_PADDING_Y));
-
-        let mut body = div().flex().flex_1().min_h_0().w_full();
-        if let Some(err) = &self.error {
-            body = body.child(
-                div()
-                    .absolute()
-                    .bottom(px(8.))
-                    .left(px(8.))
-                    .right(px(8.))
-                    .p(px(10.))
-                    .rounded(px(8.))
-                    .bg(theme.background)
-                    .border(px(1.))
-                    .border_color(theme.error)
-                    .text_color(theme.error)
-                    .text_size(px(theme.font_size - 2.))
-                    .font_family(theme.mono_font.clone())
-                    .child(err.clone()),
-            );
-        }
-        body = body.relative().child(list);
-        if let Some(spec) = &spec
-            && let Some(preview) = self.render_preview(&theme, spec)
-        {
-            body = body.child(preview);
-        }
+        let error = self.error.as_ref().map(|err| {
+            div()
+                .p(px(10.))
+                .rounded(px(8.))
+                .bg(theme.background)
+                .border(px(1.))
+                .border_color(theme.error)
+                .text_color(theme.error)
+                .text_size(px(theme.font_size - 2.))
+                .font_family(theme.mono_font.clone())
+                .child(err.clone())
+        });
 
         let mut root = div()
             .id("flick")
@@ -988,9 +1406,40 @@ impl Launcher {
             .border(px(theme.border_width))
             .border_color(theme.border)
             .overflow_hidden()
-            .child(self.render_input(&theme))
-            .child(div().flex_none().h(px(theme.border_width)).bg(theme.border))
-            .child(body);
+            .children(self.render_header(&theme));
+        if stacked && let Some(spec) = &spec {
+            root = root.children(self.render_pane(&theme, spec, true));
+        }
+
+        if has_list {
+            let list = uniform_list(
+                "rows",
+                self.rows.len(),
+                cx.processor(|this, range, _window, cx| this.render_rows(range, cx)),
+            )
+            .track_scroll(platform::scroll_handle(&self.scroll))
+            .flex_1()
+            .h_full()
+            .py(px(LIST_PADDING_Y));
+
+            let mut body = div().flex().flex_1().min_h_0().w_full();
+            if let Some(err) = error {
+                body = body.child(err.absolute().bottom(px(8.)).left(px(8.)).right(px(8.)));
+            }
+            body = body.relative().child(list);
+            if !stacked && let Some(spec) = &spec {
+                body = body.children(self.render_pane(&theme, spec, false));
+            }
+            root = root
+                .child(self.render_input(&theme, cx))
+                .child(div().flex_none().h(px(theme.border_width)).bg(theme.border))
+                .child(body);
+        } else {
+            if let Some(err) = error {
+                root = root.child(err.flex_none().mx(px(8.)).my(px(6.)));
+            }
+            root = root.child(self.render_input(&theme, cx));
+        }
         if let Some(spec) = spec.as_ref().filter(|s| s.footer) {
             root = root.child(self.render_footer(&theme, spec));
         }
@@ -1197,4 +1646,123 @@ fn word_end(s: &str, i: usize) -> usize {
         .find(|(_, c)| c.is_whitespace() || "/.-_:".contains(*c))
         .map(|(b, _)| i + skip + b)
         .unwrap_or(s.len())
+}
+
+/// Display-only cursor padding and tab replacement. Keep byte offsets intact
+/// before the cursor so UTF-8 text and the submitted input are not modified.
+fn compose_display(input: &str, cursor: usize, placeholder: &str) -> (String, usize) {
+    if input.is_empty() {
+        return (format!(" {placeholder}"), 1);
+    }
+    let mut text = input.replace('\t', " ");
+    let under = match input[cursor..].chars().next() {
+        None | Some('\n') => {
+            text.insert(cursor, ' ');
+            1
+        }
+        Some(ch) => ch.len_utf8(),
+    };
+    (text, under)
+}
+
+/// Smallest offset adjustment that keeps the actual caret's visual row in
+/// view, even when its logical paragraph is taller than the viewport.
+fn caret_scroll_offset(offset: f32, top: f32, height: f32, caret: f32, line: f32) -> f32 {
+    if caret < top {
+        offset + top - caret
+    } else if caret + line > top + height {
+        offset + top + height - caret - line
+    } else {
+        offset
+    }
+}
+
+fn clamp_cursor(s: &str, c: usize) -> usize {
+    let mut c = c.min(s.len());
+    while !s.is_char_boundary(c) {
+        c -= 1;
+    }
+    c
+}
+
+fn line_start(s: &str, c: usize) -> usize {
+    s[..c].rfind('\n').map(|i| i + 1).unwrap_or(0)
+}
+
+fn line_end(s: &str, c: usize) -> usize {
+    s[c..].find('\n').map(|i| c + i).unwrap_or(s.len())
+}
+
+/// Byte offset of the `col`th char in `s[from..to]`, or `to` if the line is shorter.
+fn at_column(s: &str, from: usize, to: usize, col: usize) -> usize {
+    s[from..to]
+        .char_indices()
+        .nth(col)
+        .map(|(i, _)| from + i)
+        .unwrap_or(to)
+}
+
+/// Same column on the line above; the start of the text from the first line.
+fn line_up(s: &str, c: usize) -> usize {
+    let start = line_start(s, c);
+    if start == 0 {
+        return 0;
+    }
+    let col = s[start..c].chars().count();
+    let prev = line_start(s, start - 1);
+    at_column(s, prev, start - 1, col)
+}
+
+/// Same column on the line below; the end of the text from the last line.
+fn line_down(s: &str, c: usize) -> usize {
+    let end = line_end(s, c);
+    if end == s.len() {
+        return s.len();
+    }
+    let col = s[line_start(s, c)..c].chars().count();
+    let next = end + 1;
+    at_column(s, next, line_end(s, next), col)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reveal_wrapped_caret_not_paragraph_start() {
+        // One paragraph spans twenty visual rows; the viewport shows four.
+        assert_eq!(caret_scroll_offset(0., 100., 80., 480., 20.), -320.);
+        // Moving to an earlier row reveals it again; visible rows do not jump.
+        assert_eq!(caret_scroll_offset(-320., 100., 80., -220., 20.), 0.);
+        assert_eq!(caret_scroll_offset(-320., 100., 80., 140., 20.), -320.);
+        assert_eq!(caret_scroll_offset(0., 100., 80., 160., 20.), 0.);
+    }
+
+    #[test]
+    fn compose_display_preserves_input_and_cursor_bytes() {
+        let s = "é\t界\n\nlast\n";
+        let at = "é\t界".len();
+        let (display, under) = compose_display(s, at, "");
+        assert_eq!(display, "é 界 \n\nlast\n");
+        assert_eq!(under, 1);
+        assert_eq!(&display[..at], "é 界");
+        assert_eq!(compose_display(s, 0, "").1, 'é'.len_utf8());
+        assert_eq!(compose_display(s, s.len(), "").0, "é 界\n\nlast\n ");
+        assert_eq!(compose_display("", 0, "Reply…"), (" Reply…".into(), 1));
+        assert_eq!(s, "é\t界\n\nlast\n");
+    }
+
+    #[test]
+    fn line_moves() {
+        let s = "abc\nde\n\nfghij";
+        assert_eq!(line_start(s, 5), 4);
+        assert_eq!(line_end(s, 5), 6);
+        assert_eq!(line_up(s, 2), 0); // first line -> start
+        assert_eq!(line_down(s, 2), 6); // "abc"[2] -> end of "de"
+        assert_eq!(line_down(s, 6), 7); // -> empty line
+        assert_eq!(line_down(s, 7), 8); // -> start of "fghij"
+        assert_eq!(line_up(s, 11), 7); // col 3 -> empty line
+        assert_eq!(line_down(s, 11), s.len());
+        assert_eq!(line_up(s, 5), 1);
+    }
 }

@@ -1,6 +1,5 @@
 -- Web picker: Chrome bookmarks, history (type "h:"), open tabs (with remote
 -- debugging on), and search-engine rows for whatever you typed.
--- A port of ~/.local/bin/browser-search.
 
 local M = {}
 
@@ -19,10 +18,11 @@ M.opts = {
 		{ name = "DuckDuckGo", bang = "", icon = "\u{f002}" },
 		{ name = "Wikipedia", bang = "!w", icon = "\u{f266}" },
 	},
-	-- Bookmarks (by name) that open in Chrome app mode: own window, no tabs.
-	app_mode = { ["Spotify"] = true },
-	-- browser-search-shots writes sha1(url).png here; shown in the preview.
-	shots = flick.home .. "/.cache/browser-search/shots",
+	-- Bookmarks (by name) that open in Chrome app mode: own window, no tabs,
+	-- e.g. { ["Spotify"] = true }.
+	app_mode = {},
+	-- Optional directory of sha1(url).png screenshots, shown in the preview.
+	shots = nil,
 	favicons = flick.cache_dir .. "/favicons",
 	history_limit = 3000,
 	-- Chrome must run with --remote-debugging-port for open tabs to show.
@@ -320,7 +320,7 @@ function M.preview(item)
 		meta[#meta + 1] = { "folder", item.badge }
 	end
 	return {
-		image = o.shots .. "/" .. flick.sha1(item.url) .. ".png",
+		image = o.shots and (o.shots .. "/" .. flick.sha1(item.url) .. ".png") or nil,
 		title = item.title,
 		text = item.url,
 		meta = meta,

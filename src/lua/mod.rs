@@ -35,12 +35,20 @@ pub enum Request {
         key: String,
         item: Option<ItemRef>,
         query: String,
+        arg: Option<String>,
         reply: Reply<ActionOutcome>,
     },
+    /// `item` is None for a picker with no list: the pane shows one preview.
     Preview {
         picker: String,
-        item: ItemRef,
+        item: Option<ItemRef>,
+        arg: Option<String>,
         reply: Reply<Option<Preview>>,
+    },
+    Header {
+        picker: String,
+        arg: Option<String>,
+        reply: Reply<Option<Header>>,
     },
 }
 
@@ -102,24 +110,36 @@ impl LuaHandle {
         key: String,
         item: Option<ItemRef>,
         query: String,
+        arg: Option<String>,
     ) -> Result<ActionOutcome, String> {
         self.call(|reply| Request::Action {
             picker,
             key,
             item,
             query,
+            arg,
             reply,
         })
         .await
     }
 
-    pub async fn preview(&self, picker: String, item: ItemRef) -> Result<Option<Preview>, String> {
+    pub async fn preview(
+        &self,
+        picker: String,
+        item: Option<ItemRef>,
+        arg: Option<String>,
+    ) -> Result<Option<Preview>, String> {
         self.call(|reply| Request::Preview {
             picker,
             item,
+            arg,
             reply,
         })
         .await
+    }
+
+    pub async fn header(&self, picker: String, arg: Option<String>) -> Result<Option<Header>, String> {
+        self.call(|reply| Request::Header { picker, arg, reply }).await
     }
 }
 
@@ -182,19 +202,27 @@ impl Runtime {
                 key,
                 item,
                 query,
+                arg,
                 reply,
             } => {
                 let r = self
-                    .action(&picker, &key, item, &query)
+                    .action(&picker, &key, item, &query, arg.as_deref())
                     .map_err(|e| e.to_string());
                 reply.try_send(r).ok();
             }
             Request::Preview {
                 picker,
                 item,
+                arg,
                 reply,
             } => {
-                let r = self.preview(&picker, item).map_err(|e| e.to_string());
+                let r = self
+                    .preview(&picker, item, arg.as_deref())
+                    .map_err(|e| e.to_string());
+                reply.try_send(r).ok();
+            }
+            Request::Header { picker, arg, reply } => {
+                let r = self.header(&picker, arg.as_deref()).map_err(|e| e.to_string());
                 reply.try_send(r).ok();
             }
         }
@@ -339,6 +367,7 @@ impl Runtime {
         key: &str,
         item: Option<ItemRef>,
         query: &str,
+        arg: Option<&str>,
     ) -> anyhow::Result<ActionOutcome> {
         let ptable = self.picker_table(picker)?;
         let flick = self.flick()?;
@@ -361,7 +390,7 @@ impl Runtime {
             Some(r) => self.lookup(picker, r)?,
             None => Value::Nil,
         };
-        let ctx = self.make_ctx(picker, query, key)?;
+        let ctx = self.make_ctx(picker, query, key, arg)?;
         handler.call::<()>((item_value, ctx.clone()))?;
 
         Ok(ActionOutcome {
@@ -375,22 +404,41 @@ impl Runtime {
         })
     }
 
-    fn make_ctx(&self, picker: &str, query: &str, key: &str) -> anyhow::Result<Table> {
+    /// `ctx.input` is the whole text in the box (newlines and all in compose
+    /// mode); `ctx.query` is the same string, kept for filter pickers.
+    /// `ctx.arg` is the `flick open <picker> <arg>` argument.
+    fn make_ctx(
+        &self,
+        picker: &str,
+        query: &str,
+        key: &str,
+        arg: Option<&str>,
+    ) -> anyhow::Result<Table> {
         let t = self.lua.create_table()?;
         t.set("picker", picker)?;
         t.set("query", query)?;
+        t.set("input", query)?;
         t.set("key", key)?;
+        t.set("arg", arg)?;
         let mk: Function = self.flick()?.get("_ctx")?;
         Ok(mk.call(t)?)
     }
 
-    fn preview(&mut self, picker: &str, r: ItemRef) -> anyhow::Result<Option<Preview>> {
+    fn preview(
+        &mut self,
+        picker: &str,
+        r: Option<ItemRef>,
+        arg: Option<&str>,
+    ) -> anyhow::Result<Option<Preview>> {
         let ptable = self.picker_table(picker)?;
         let Some(f) = ptable.get::<Option<Function>>("preview")? else {
             return Ok(None);
         };
-        let item = self.lookup(picker, r)?;
-        let ctx = self.make_ctx(picker, "", "preview")?;
+        let item = match r {
+            Some(r) => self.lookup(picker, r)?,
+            None => Value::Nil,
+        };
+        let ctx = self.make_ctx(picker, "", "preview", arg)?;
         Ok(match f.call::<Value>((item, ctx))? {
             Value::Table(t) => Some(Preview {
                 image: t
@@ -399,12 +447,37 @@ impl Runtime {
                     .filter(|p| p.exists()),
                 title: t.get("title")?,
                 text: t.get("text")?,
+                markdown: t.get("markdown")?,
                 mono: t.get::<Option<bool>>("mono")?.unwrap_or(false),
                 meta: read_meta(t.get("meta")?)?,
             }),
             Value::String(s) => Some(Preview {
                 text: Some(s.to_string_lossy().to_string()),
                 ..Default::default()
+            }),
+            _ => None,
+        })
+    }
+
+    /// `header = function(ctx) return { title =, subtitle = } end`, or a
+    /// string, or a table, or a function returning a string.
+    fn header(&mut self, picker: &str, arg: Option<&str>) -> anyhow::Result<Option<Header>> {
+        let ptable = self.picker_table(picker)?;
+        let v = match ptable.get::<Value>("header")? {
+            Value::Function(f) => {
+                let ctx = self.make_ctx(picker, "", "header", arg)?;
+                f.call::<Value>(ctx)?
+            }
+            v => v,
+        };
+        Ok(match v {
+            Value::String(s) => Some(Header {
+                title: s.to_string_lossy().to_string(),
+                subtitle: None,
+            }),
+            Value::Table(t) => Some(Header {
+                title: t.get::<Option<String>>("title")?.unwrap_or_default(),
+                subtitle: t.get("subtitle")?,
             }),
             _ => None,
         })
@@ -494,17 +567,7 @@ fn read_config(lua: &Lua) -> anyhow::Result<Config> {
     let preview = parse_preview(setup.get("preview")?, &PreviewCfg::default())?;
 
     let mut keys = default_keys();
-    if let Some(t) = setup.get::<Option<Table>>("keys")? {
-        for pair in t.pairs::<String, String>() {
-            let (k, v) = pair?;
-            match Builtin::parse(&v) {
-                Some(b) => {
-                    keys.insert(normalize_key(&k), b);
-                }
-                None => anyhow::bail!("keys: unknown command {v:?} for {k:?}"),
-            }
-        }
-    }
+    parse_keys(setup.get("keys")?, &mut keys)?;
 
     let footer = setup.get::<Option<bool>>("footer")?.unwrap_or(true);
     let wrap = setup.get::<Option<bool>>("wrap")?.unwrap_or(true);
@@ -605,19 +668,29 @@ fn parse_picker(
         actions.sort_by(|a, b| (a.key != "enter", &a.key).cmp(&(b.key != "enter", &b.key)));
     }
 
+    let mut keys = HashMap::new();
+    parse_keys(t.get("keys")?, &mut keys)?;
+    let (input, input_placeholder) = parse_input(t.get("input")?, &InputCfg::default())?;
+
     Ok(PickerSpec {
         name: name.to_string(),
         prompt: t
             .get::<Option<String>>("prompt")?
             .unwrap_or_else(|| format!("{name} ❯")),
-        placeholder: t
-            .get::<Option<String>>("placeholder")?
-            .unwrap_or_else(|| "Search…".into()),
+        placeholder: match input_placeholder {
+            Some(p) => p,
+            None => t
+                .get::<Option<String>>("placeholder")?
+                .unwrap_or_else(|| "Search…".into()),
+        },
         sources,
         has_query_fn: t.get::<Option<Function>>("query")?.is_some(),
         query_rows_on_top: t.get::<Option<String>>("query_position")?.as_deref() == Some("top"),
         actions,
         has_preview: t.get::<Option<Function>>("preview")?.is_some(),
+        has_header: !t.get::<Value>("header")?.is_nil(),
+        input,
+        keys,
         window: parse_window(t.get("window")?, window)?,
         theme: parse_theme(t.get("theme")?, theme)?,
         preview: parse_preview(t.get("preview_window")?, preview)?,
@@ -627,9 +700,15 @@ fn parse_picker(
 }
 
 /// `pickers = { web = {...} }` entry: preview, footer, wrap, window, theme, prompt,
-/// placeholder (hotkey is handled by the caller).
+/// placeholder, keys, input (hotkey is handled by the caller).
 fn apply_overrides(spec: &mut PickerSpec, ov: &Table) -> anyhow::Result<()> {
     spec.preview = parse_preview(ov.get("preview")?, &spec.preview)?;
+    parse_keys(ov.get("keys")?, &mut spec.keys)?;
+    let (input, placeholder) = parse_input(ov.get("input")?, &spec.input)?;
+    spec.input = input;
+    if let Some(p) = placeholder {
+        spec.placeholder = p;
+    }
     spec.window = parse_window(ov.get("window")?, &spec.window)?;
     spec.theme = parse_theme(ov.get("theme")?, &spec.theme)?;
     if let Some(f) = ov.get::<Option<bool>>("footer")? {
@@ -645,6 +724,41 @@ fn apply_overrides(spec: &mut PickerSpec, ov: &Table) -> anyhow::Result<()> {
         spec.placeholder = p;
     }
     Ok(())
+}
+
+/// `keys = { ["ctrl-n"] = "preview_down" }` into `into`.
+fn parse_keys(t: Option<Table>, into: &mut HashMap<String, Builtin>) -> anyhow::Result<()> {
+    let Some(t) = t else { return Ok(()) };
+    for pair in t.pairs::<String, String>() {
+        let (k, v) = pair?;
+        match Builtin::parse(&v) {
+            Some(b) => {
+                into.insert(normalize_key(&k), b);
+            }
+            None => anyhow::bail!("keys: unknown command {v:?} for {k:?}"),
+        }
+    }
+    Ok(())
+}
+
+/// `input = { mode = "compose", newline = "shift-enter", placeholder =, max_lines = }`.
+/// The placeholder is returned for the caller to apply.
+fn parse_input(t: Option<Table>, base: &InputCfg) -> anyhow::Result<(InputCfg, Option<String>)> {
+    let Some(t) = t else { return Ok((base.clone(), None)) };
+    let mut c = base.clone();
+    match t.get::<Option<String>>("mode")?.as_deref() {
+        None => {}
+        Some("filter") => c.mode = InputMode::Filter,
+        Some("compose") => c.mode = InputMode::Compose,
+        Some(o) => anyhow::bail!("input.mode: expected filter/compose, got {o:?}"),
+    }
+    if let Some(k) = t.get::<Option<String>>("newline")? {
+        c.newline = normalize_key(&k);
+    }
+    if let Some(n) = t.get::<Option<u32>>("max_lines")? {
+        c.max_lines = n.max(1);
+    }
+    Ok((c, t.get("placeholder")?))
 }
 
 fn parse_refresh(v: Value) -> anyhow::Result<Refresh> {
@@ -815,8 +929,20 @@ fn parse_preview(v: Value, base: &PreviewCfg) -> anyhow::Result<PreviewCfg> {
         Value::Nil => {}
         Value::Boolean(b) => p.visible = b,
         Value::Table(t) => {
+            match t.get::<Option<String>>("position")?.as_deref() {
+                None => {}
+                Some("side") | Some("right") => p.position = PanePosition::Side,
+                Some("above") | Some("top") => p.position = PanePosition::Above,
+                Some(o) => anyhow::bail!("preview.position: expected side/above, got {o:?}"),
+            }
             if let Some(w) = num(&t, "width")? {
                 p.width = w.clamp(0.1, 0.9);
+            }
+            if let Some(h) = num(&t, "height")? {
+                p.height = h.clamp(0.1, 0.95);
+            }
+            if let Some(v) = t.get::<Option<bool>>("scroll")? {
+                p.scroll = Some(v);
             }
             if let Some(v) = t.get::<Option<bool>>("visible")? {
                 p.visible = v;
@@ -825,4 +951,111 @@ fn parse_preview(v: Value, base: &PreviewCfg) -> anyhow::Result<PreviewCfg> {
         o => anyhow::bail!("preview: unexpected {}", o.type_name()),
     }
     Ok(p)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn runtime(script: &str) -> Runtime {
+        let rt = Runtime::new(PathBuf::from("unused-test-config.lua"));
+        api::install(&rt.lua, Path::new("/tmp")).unwrap();
+        rt.lua.load(include_str!("prelude.lua")).exec().unwrap();
+        rt.lua.load(script).exec().unwrap();
+        rt
+    }
+
+    #[test]
+    fn preview_visibility_merges_in_all_input_modes() {
+        for global in ["false", "{ visible = false, height = 0.61 }"] {
+            let rt = runtime(&format!(r#"
+                flick.setup {{ preview = {global}, pickers = {{
+                    overridden = {{ input = {{ mode = "compose" }} }},
+                    enabled = {{ preview = {{ visible = true }} }},
+                    hidden = {{ preview = false }},
+                }} }}
+                flick.picker("filter", {{ items = {{ "one" }} }})
+                flick.picker("listless", {{}})
+                flick.picker("compose", {{ input = {{ mode = "compose" }} }})
+                flick.picker("overridden", {{ items = {{ "one" }} }})
+                flick.picker("enabled", {{ input = {{ mode = "compose" }} }})
+                flick.picker("hidden", {{ preview_window = {{ visible = true }} }})
+                flick.picker("local", {{ preview_window = {{ visible = true }} }})
+            "#));
+            let cfg = read_config(&rt.lua).unwrap();
+            for name in ["filter", "listless", "compose", "overridden", "hidden"] {
+                assert!(!cfg.picker(name).unwrap().preview.visible, "{name}: {global}");
+            }
+            assert!(cfg.picker("enabled").unwrap().preview.visible);
+            assert!(cfg.picker("local").unwrap().preview.visible);
+            assert!(cfg.picker("overridden").unwrap().compose());
+            if global.starts_with('{') {
+                assert_eq!(cfg.picker("compose").unwrap().preview.height, 0.61);
+            }
+        }
+    }
+
+    #[test]
+    fn compose_action_receives_one_brick_and_arg() {
+        let mut rt = runtime(r#"
+            calls = 0
+            flick.picker("compose", {
+                input = { mode = "compose" },
+                actions = { enter = function(item, ctx)
+                    assert(item == nil)
+                    calls = calls + 1
+                    received = ctx.input
+                    argument = ctx.arg
+                    ctx:refresh()
+                end },
+            })
+        "#);
+        let brick = "first\n\nsecond\t界\n";
+        let outcome = rt.action("compose", "enter", None, brick, Some("session-id")).unwrap();
+        assert_eq!(rt.lua.globals().get::<u32>("calls").unwrap(), 1);
+        assert_eq!(rt.lua.globals().get::<String>("received").unwrap(), brick);
+        assert_eq!(rt.lua.globals().get::<String>("argument").unwrap(), "session-id");
+        assert!(outcome.keep_open && outcome.refresh);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spawn_writes_one_brick_to_stdin_and_closes_it() {
+        use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+        let dir = std::env::temp_dir().join(format!(
+            "flick-stdin-test-{}-{}", std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let rt = runtime("");
+        rt.lua.globals().set("pending", dir.join("pending").to_str().unwrap()).unwrap();
+        rt.lua.globals().set("done", dir.join("done").to_str().unwrap()).unwrap();
+        // Larger than a pipe buffer: exercise background writing and EOF.
+        let input = "first\n\nsecond\t界\n".repeat(10_000);
+        rt.lua.globals().set("brick", input.as_str()).unwrap();
+        rt.lua.load(r#"
+            flick.spawn({"sh", "-c", 'cat > "$1" && mv "$1" "$2"',
+                         "flick-test", pending, done}, {
+                input = flick.bracketed_paste(brick) .. "\r",
+            })
+        "#).exec().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !dir.join("done").exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let actual = std::fs::read(dir.join("done"));
+        std::fs::remove_dir_all(dir).unwrap();
+        let expected = [b"\x1b[200~".as_slice(), input.as_bytes(), b"\x1b[201~\r"].concat();
+        assert_eq!(actual.unwrap(), expected);
+    }
+
+    #[test]
+    fn bracketed_paste_preserves_arbitrary_bytes_without_submit() {
+        let rt = runtime("");
+        let wrap: Function = rt.flick().unwrap().get("bracketed_paste").unwrap();
+        let input = b"one\n\ntwo\r\n\t\x00\xff";
+        let output: mlua::String = wrap.call(rt.lua.create_string(input).unwrap()).unwrap();
+        let expected = [b"\x1b[200~".as_slice(), input, b"\x1b[201~"].concat();
+        assert_eq!(output.as_bytes().as_ref(), expected.as_slice());
+    }
 }
