@@ -1,4 +1,5 @@
 mod agent;
+mod clip;
 mod config;
 mod ipc;
 mod lua;
@@ -25,6 +26,7 @@ USAGE:
   flick reload              reload the Lua config
   flick list                list picker names
   flick agent ...           reply to coding agents in Rex (flick agent help)
+  flick clip ...            clipboard history on macOS (flick clip help)
   flick service on|off|status  start flick at login (macOS: a Flick.app login item)
   flick quit                stop the daemon
 
@@ -59,6 +61,12 @@ fn main() {
         Some("-h") | Some("--help") | Some("help") => println!("{USAGE}"),
         Some("service") => {
             if let Err(e) = service(args.get(1).map(String::as_str)) {
+                eprintln!("flick: {e:#}");
+                std::process::exit(1);
+            }
+        }
+        Some("clip") => {
+            if let Err(e) = clip::main(&args[1..]) {
                 eprintln!("flick: {e:#}");
                 std::process::exit(1);
             }

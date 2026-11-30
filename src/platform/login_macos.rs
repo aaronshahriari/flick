@@ -19,6 +19,7 @@ unsafe extern "C" {}
 
 pub const DAEMON: &str = "com.aaronshahriari.flick";
 pub const AGENT_WATCH: &str = "com.aaronshahriari.flick.agent-watch";
+pub const CLIP_WATCH: &str = "com.aaronshahriari.flick.clip-watch";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Status {

@@ -27,6 +27,7 @@ It downloads the release for your machine: macOS or Linux, arm64 or x86_64. On m
 |---|---|
 | `--service` | start flick at login |
 | `--agents` | set up the agent picker. See [Agents](#examples) |
+| `--clipboard` | set up the clipboard picker. See [Clipboard](#examples) |
 | `--source` | build with cargo instead. `./install.sh` from a checkout always does |
 
 **Open** with `flick toggle web`. `open`, `toggle`, and `reload` start the daemon if it isn't running.
@@ -221,6 +222,51 @@ rm ~/.pi/agent/extensions/flick.ts
 
 </details>
 
+<details>
+<summary><b>Clipboard</b>: everything you copied, searchable</summary>
+
+<br>
+
+[`config/lua/clip.lua`](config/lua/clip.lua). Text, images, and copied files, newest first. Type to filter.
+
+**Set up**
+
+```sh
+curl -fsSL https://github.com/aaronshahriari/flick/raw/master/install.sh | sh -s -- --clipboard
+```
+
+```lua
+-- init.lua
+local clip = require("clip")
+clip.opts.paste = true -- macOS: Enter pastes too. Default: Enter only copies
+clip.setup()
+```
+
+Bind `flick toggle clip`.
+
+| Key | |
+|---|---|
+| `enter` | macOS: copy, or paste with `opts.paste`. Linux: paste |
+| `ctrl-y` | copy |
+| `ctrl-o` | open the image, the file, or the URL |
+| `ctrl-d` | forget the entry (macOS) |
+
+**macOS.** `--clipboard` runs `flick clip service on`: a Flick.app login item, `flick clip watch`, that records the clipboard into `~/.local/state/flick/clipboard-history.json`. macOS has no "clipboard changed" event, so it checks the pasteboard's change counter twice a second and reads the contents only when it moves.
+
+- **Privacy.** Newer macOS asks before an app reads the clipboard. The question names Flick. Allow it, or set Flick to Allow under System Settings → Privacy & Security → Paste from Other Apps. A source build is signed ad hoc, so macOS may ask again after a rebuild.
+- **Paste.** `opts.paste` copies the entry and then presses ⌘V for you. That needs Accessibility for Flick. macOS asks the first time. Without it, the entry is still copied.
+- **Skipped.** Passwords, and anything else an app marks as concealed or transient ([nspasteboard.org](http://nspasteboard.org)). Blank text, text over 1 MB, images over 32 MB. It keeps the newest 300.
+
+```sh
+flick clip service on|off|status
+flick clip copy 0        # newest entry back on the clipboard
+flick clip clear
+```
+
+**Linux.** Omarchy already records the clipboard into `~/.local/state/omarchy/clipboard-history.json`. The picker reads that file and uses Omarchy's paste and open commands. Point `clip.opts.history` at another file in the same format to use something else.
+
+</details>
+
 ---
 
 ## Config
@@ -368,7 +414,8 @@ The header sits above the pane and does not scroll. It runs on open and on `ctx:
 | | |
 |---|---|
 | `flick.os` | `"macos"` or `"linux"` |
-| `flick.home` `config_dir` `cache_dir` | |
+| `flick.home` `config_dir` `cache_dir` `state_dir` | |
+| `flick.exe` | this flick binary, for running `flick …` from an action |
 | `flick.open(target, {app=, new=, background=, args=})` | macOS `open`. Linux: `xdg-open`, or run `app` with `args` |
 | `flick.spawn(cmd, {input=, cwd=, env=})` | a string runs in `sh -c`. a table is argv. `input` goes to stdin |
 | `flick.bracketed_paste(text)` | `ESC[200~ text ESC[201~`, so a terminal reads newlines as data. No trailing CR |
@@ -399,6 +446,7 @@ On Linux those call `xdg-open`, `wl-copy` / `wl-paste` (or `xclip`), and `notify
 | `flick list` | picker names |
 | `flick quit` | stop. a login service does not restart a clean exit |
 | `flick agent …` | the agent picker's hook and watchers. See [Agents](#examples) |
+| `flick clip …` | clipboard history on macOS. See [Clipboard](#examples) |
 
 A release is a `v*` tag: `git tag v0.2.0 && git push --tags`. CI builds every target and publishes them.
 

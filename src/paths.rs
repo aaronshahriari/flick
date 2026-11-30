@@ -24,6 +24,15 @@ pub fn cache_dir() -> PathBuf {
     dir
 }
 
+/// `$XDG_STATE_HOME/flick`, else `~/.local/state/flick`. Kept data that isn't
+/// config: the clipboard history.
+pub fn state_dir() -> PathBuf {
+    let base = std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home().join(".local/state"));
+    base.join("flick")
+}
+
 pub fn socket_path() -> PathBuf {
     cache_dir().join("flick.sock")
 }

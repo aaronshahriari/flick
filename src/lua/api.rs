@@ -16,6 +16,11 @@ pub fn install(lua: &Lua, config_dir: &Path) -> LuaResult<()> {
     flick.set("home", paths::home().to_string_lossy().to_string())?;
     flick.set("config_dir", config_dir.to_string_lossy().to_string())?;
     flick.set("cache_dir", paths::cache_dir().to_string_lossy().to_string())?;
+    flick.set("state_dir", paths::state_dir().to_string_lossy().to_string())?;
+    // This binary, for running `flick …` subcommands without relying on PATH.
+    if let Ok(exe) = std::env::current_exe() {
+        flick.set("exe", exe.to_string_lossy().to_string())?;
+    }
 
     flick.set(
         "log",

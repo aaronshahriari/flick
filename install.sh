@@ -3,7 +3,7 @@
 #
 #   curl -fsSL https://raw.githubusercontent.com/aaronshahriari/flick/master/install.sh | sh
 #   curl -fsSL https://raw.githubusercontent.com/aaronshahriari/flick/master/install.sh | sh -s -- --service --agents
-#   ./install.sh [--service] [--agents] [--source]
+#   ./install.sh [--service] [--agents] [--clipboard] [--source]
 #
 # Piped, it downloads the release for this machine (`gh` when you are logged
 # in, else curl). From a checkout, or with --source, it builds with cargo.
@@ -17,6 +17,8 @@
 #               Linux: $XDG_CONFIG_HOME/systemd/user/flick.service
 #   --agents    set up the agent picker: the pi hook, a login service that
 #               watches this machine's Rex server, and lua/agent.lua
+#   --clipboard set up the clipboard picker: lua/clip.lua, and on macOS a
+#               login item that records the clipboard (Linux reads Omarchy's)
 #   --source    build from source even when piped
 #
 # FLICK_GH       owner/repo for releases (default: aaronshahriari/flick)
@@ -32,7 +34,7 @@ REF="${FLICK_REF:-master}"
 
 usage() {
   cat <<'EOF'
-usage: install.sh [--service] [--agents] [--source]
+usage: install.sh [--service] [--agents] [--clipboard] [--source]
 
   installs flick (a release when piped, else built from source) and writes a
   default config to $XDG_CONFIG_HOME/flick or ~/.config/flick if you don't
@@ -41,17 +43,20 @@ usage: install.sh [--service] [--agents] [--source]
 
   --service  start flick at login (a Flick.app login item on macOS, a systemd user service on Linux)
   --agents   set up the agent picker: pi hook, Rex watcher at login, lua/agent.lua
+  --clipboard  set up the clipboard picker: lua/clip.lua, and a clipboard watcher at login (macOS)
   --source   build with cargo instead of downloading a release
 EOF
 }
 
 service=0
 agents=0
+clipboard=0
 source_build=0
 for arg in "$@"; do
   case $arg in
     --service) service=1 ;;
     --agents) agents=1 ;;
+    --clipboard) clipboard=1 ;;
     --agent)
       echo "flick: --agent is now --service (start at login). --agents sets up the agent picker." >&2
       exit 1
@@ -330,6 +335,34 @@ fi
 if [ "$agents" -eq 0 ] && [ "$(uname -s)" = Darwin ]; then
   if [ -s "$HOME/.cache/flick/agent-hosts" ] || ls "$HOME"/Library/LaunchAgents/com.flick.agent-watch.*.plist >/dev/null 2>&1; then
     "$bin" agent service --refresh >/dev/null && printf '%-8s %s\n' watcher restarted
+  fi
+fi
+
+# The clipboard picker. Adds files; never edits a config you already have.
+if [ "$clipboard" -eq 1 ]; then
+  if [ ! -e "$config_dir/lua/clip.lua" ]; then
+    mkdir -p "$config_dir/lua"
+    cp "$config_src/lua/clip.lua" "$config_dir/lua/clip.lua"
+    printf '%-8s %s\n' picker "$config_dir/lua/clip.lua"
+  fi
+  if ! grep -q 'require("clip")' "$config_dir/init.lua" 2>/dev/null; then
+    if [ "$config_new" -eq 1 ]; then
+      printf '\nrequire("clip").setup()\n' >> "$config_dir/init.lua"
+    else
+      printf '%-8s %s\n' todo "add require(\"clip\").setup() to $config_dir/init.lua"
+    fi
+  fi
+  if [ "$(uname -s)" = Darwin ]; then
+    "$bin" clip service on | sed 's/^clipboard /clip     /'
+  else
+    printf '%-8s %s\n' clip "reads Omarchy's history (~/.local/state/omarchy/clipboard-history.json)"
+  fi
+fi
+
+# macOS: keep a running clipboard watcher on the new Flick.app.
+if [ "$clipboard" -eq 0 ] && [ "$(uname -s)" = Darwin ]; then
+  if "$bin" clip service status 2>/dev/null | grep -q '^clipboard on$'; then
+    "$bin" clip service on >/dev/null && printf '%-8s %s\n' clip "watcher restarted"
   fi
 fi
 

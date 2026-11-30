@@ -4,8 +4,8 @@
 #   scripts/bundle-macos.sh BINARY OUT_DIR [VERSION]
 #
 # Writes OUT_DIR/Flick.app with the binary, icon, default config
-# (Contents/Resources/config) and the login-item plists that `flick service`
-# and `flick agent service` register. Signing is the caller's job.
+# (Contents/Resources/config) and the login-item plists that `flick service`,
+# `flick agent service` and `flick clip service` register. Signing is the caller's job.
 set -eu
 bin=$1
 out=$2
@@ -23,5 +23,6 @@ cp "$root/assets/Flick.icns" "$app/Contents/Resources/Flick.icns"
 cp -R "$root/config" "$app/Contents/Resources/config"
 cp "$root/macos/com.aaronshahriari.flick.plist" \
    "$root/macos/com.aaronshahriari.flick.agent-watch.plist" \
+   "$root/macos/com.aaronshahriari.flick.clip-watch.plist" \
    "$app/Contents/Library/LaunchAgents/"
 echo "$app"
