@@ -15,47 +15,90 @@
 
 ---
 
+flick is a popup you open with a key. What's in it is up to a few lines of Lua: your browser's bookmarks and history, your clipboard, a reply box for a coding agent, or anything you write yourself.
+
+**What comes with it**
+
+- **Web.** Bookmarks, history, open tabs, and search for Chrome, Brave, Edge, and Chromium.
+- **Clipboard.** Everything you copied (text, images, files, screenshots), searchable.
+- **Agents.** When a coding agent in [Rex](https://www.superlogical.com/rex/docs/installation) finishes or asks you something, flick pops up with its reply, and you answer from wherever you are.
+- **Your own.** A picker is one Lua file. See [Write a picker](#write-a-picker).
+
+## Install
+
 ```sh
-curl -fsSL \
-  https://github.com/aaronshahriari/flick/raw/master/install.sh \
-  | sh
+curl -fsSL https://github.com/aaronshahriari/flick/raw/master/install.sh | sh
 ```
 
-It downloads the release for your machine: macOS or Linux, arm64 or x86_64. On macOS that's a signed, notarized `Flick.app` in `/Applications`, with `~/.local/bin/flick` linked to it; its login items show up under System Settings → Login Items (`flick service on|off|status`). Options go after `sh -s --`:
+Add options after `sh -s --`, for example `| sh -s -- --service --clipboard --agents`:
 
 | | |
 |---|---|
 | `--service` | start flick at login |
-| `--agents` | set up the agent picker. See [Agents](#examples) |
-| `--clipboard` | set up the clipboard picker. See [Clipboard](#examples) |
-| `--source` | build with cargo instead. `./install.sh` from a checkout always does |
+| `--clipboard` | set up the clipboard picker, and on macOS a clipboard recorder at login |
+| `--agents` | set up the agent picker: the pi hook and a Rex watcher at login |
+| `--source` | build with cargo instead of downloading. `./install.sh` from a checkout always does |
 
-**Open** with `flick toggle web`. `open`, `toggle`, and `reload` start the daemon if it isn't running.
+**What it installs**
+
+| | macOS | Linux |
+|---|---|---|
+| App | `/Applications/Flick.app` (or `~/Applications`), signed and notarized | — |
+| Command | `~/.local/bin/flick`, a link into the app | `~/.local/bin/flick` |
+| Config | `~/.config/flick/`, only if you don't have one | same |
+| Login items | inside Flick.app, listed in System Settings → General → Login Items | systemd user units |
+
+macOS 13 or later. Linux needs Wayland or X11 libraries; the installer tells you which are missing.
+
+**Upgrade:** run the same command again. It keeps your config, and restarts whatever login items you already have from the new version.
+
+**Uninstall**
+
+```sh
+# macOS
+flick service off; flick clip service off; flick agent service --remove local
+rm -rf /Applications/Flick.app ~/.local/bin/flick ~/.pi/agent/extensions/flick.ts
+
+# Linux
+systemctl --user disable --now flick.service flick-agent-watch@local.service
+rm -f ~/.local/bin/flick ~/.config/systemd/user/flick*.service ~/.pi/agent/extensions/flick.ts
+```
+
+`~/.config/flick`, `~/.cache/flick` and `~/.local/state/flick` are yours to delete.
+
+## Open it
+
+`flick toggle <picker>` opens a picker, or closes it if it's showing. It starts flick if it isn't running.
+
+**macOS:** bind keys in `init.lua`. No Accessibility permission needed.
+
+```lua
+flick.bind("hyper+g", "web")     -- hyper = cmd+ctrl+alt
+flick.bind("hyper+v", "clip")
+```
+
+**Linux:** bind the command in your compositor.
 
 ```
 # Hyprland
 bind = SUPER, G, exec, flick toggle web
-
-# skhd
-hyper - g : flick toggle web
+bind = SUPER, V, exec, flick toggle clip
 ```
 
-macOS can bind in config: `hotkey = "hyper+g"`. No Accessibility permission. Linux ignores `hotkey`. Bind the CLI. `cmd` means Super.
-
-Wayland draws a layer-shell overlay, or a normal window if the compositor has none. Click outside to dismiss.
+Escape or a click outside closes it. On Wayland it's a layer-shell overlay, or a normal window if the compositor has none.
 
 ---
 
-## Examples
+## Pickers
 
-Each one is a Lua file in [`config/lua/`](config/lua). The installer copies them into a new config. Copy one into `~/.config/flick/lua/`, `require` it from `init.lua`, and change what you like.
+Each one is a Lua file in [`config/lua/`](config/lua). A new config gets all three; load the ones you want from `init.lua`. To change one, edit your copy in `~/.config/flick/lua/`. Saving reloads flick.
 
 <details>
 <summary><b>Web</b>: bookmarks, history, open tabs, and search</summary>
 
 <br>
 
-[`config/lua/web.lua`](config/lua/web.lua). Reads a Chromium-family browser profile: Chrome, Chromium, Brave, Edge.
+[`config/lua/web.lua`](config/lua/web.lua) reads a Chromium-family browser profile.
 
 ```lua
 -- init.lua
@@ -65,7 +108,7 @@ web.opts.profile = flick.home .. "/Library/Application Support/BraveSoftware/Bra
 web.setup()
 ```
 
-Bind `flick toggle web`. Type to fuzzy-find bookmarks. `h:` searches history. Anything else offers search rows, or an "Open" row when it looks like a URL. A `!bang` goes straight to DuckDuckGo.
+Type to search bookmarks. `h:` searches history. Anything else offers search rows, or an "Open" row when it looks like a URL. A `!bang` goes straight to DuckDuckGo.
 
 | Key | |
 |---|---|
@@ -74,20 +117,20 @@ Bind `flick toggle web`. Type to fuzzy-find bookmarks. `h:` searches history. An
 | `ctrl-t` | new window |
 | `ctrl-y` | copy the URL |
 
-**`web.opts`**, set before `setup()`:
+**Options** (`web.opts`, before `setup()`):
 
 | | |
 |---|---|
-| `app` | macOS: an app for `open -a`, like `"Google Chrome"`. Linux: a command, like `"chromium"` |
-| `profile` | the profile directory. It holds `Bookmarks`, `History`, `Favicons` |
-| `search` | search URL. `%s` is the query. Default DuckDuckGo |
-| `engines` | search rows: `{ name, bang, icon }`. The bang rides along to DuckDuckGo |
-| `app_mode` | bookmark names that open as an app window: `{ ["Spotify"] = true }` |
-| `history_limit` | rows read from history. Default 3000 |
-| `open_tabs` | list open tabs. Needs the browser started with `--remote-debugging-port=9222` |
-| `shots` | a directory of `sha1(url).png` screenshots for the preview |
+| `app` | macOS: an app name, like `"Google Chrome"`. Linux: a command, like `"chromium"` |
+| `profile` | the profile folder (it holds `Bookmarks`, `History`, `Favicons`) |
+| `search` | search URL, `%s` is the query. Default DuckDuckGo |
+| `engines` | search rows: `{ name, bang, icon }` |
+| `app_mode` | bookmarks that open as an app window: `{ ["Spotify"] = true }` |
+| `history_limit` | history rows read. Default 3000 |
+| `open_tabs` | list open tabs. The browser must run with `--remote-debugging-port=9222` |
+| `shots` | a folder of `sha1(url).png` screenshots for the preview |
 
-Profile directories:
+**Profile folders.** Other profiles are `Profile 1`, `Profile 2`… next to `Default`.
 
 | | macOS | Linux |
 |---|---|---|
@@ -96,132 +139,6 @@ Profile directories:
 | Brave | `~/Library/Application Support/BraveSoftware/Brave-Browser/Default` | `~/.config/BraveSoftware/Brave-Browser/Default` |
 | Edge | `~/Library/Application Support/Microsoft Edge/Default` | `~/.config/microsoft-edge/Default` |
 
-Another profile is `Profile 1`, `Profile 2`… beside `Default`.
-
-Size, keys, and preview go through `pickers.web` like any picker:
-
-```lua
-flick.setup { pickers = { web = { window = { width = 900, max_rows = 8 }, preview = true } } }
-```
-
-</details>
-
-<details>
-<summary><b>Agents</b>: reply to coding agents running in Rex</summary>
-
-<br>
-
-[`config/lua/agent.lua`](config/lua/agent.lua). When a coding agent in a [Rex](https://www.superlogical.com/rex/docs/installation) terminal finishes or asks you something, flick opens with its last reply. Read it, type an answer, press Enter. The answer lands in the agent's terminal as one message, newlines and all. You never leave what you were doing.
-
-Works with [pi](https://github.com/earendil-works/pi) today. The agent has to run directly in a Rex terminal, not in tmux inside one.
-
-**Set up**
-
-```sh
-curl -fsSL https://github.com/aaronshahriari/flick/raw/master/install.sh | sh -s -- --service --agents
-```
-
-`--agents` installs the pi hook, starts a watcher for this machine's Rex server at login, and adds `lua/agent.lua`. It never edits a config you already have. Add the picker yourself:
-
-```lua
--- init.lua
-require("agent").setup()
-```
-
-Pi sessions that are already running need `/reload`. On macOS, run the installer from a Rex terminal, so it can find `rex`.
-
-**Pick which sessions pop up.** It's off for every session until you turn it on. In pi, press `alt-t` (or `/flick`, `/flick on`, `/flick off`) to toggle flick for that session. pi says `flick: on for this session`, and the session remembers it across `/resume`. Turning it off, or quitting pi, deletes the reply file, so the watcher skips that terminal. `FLICK_NOTIFY=1 pi` starts with it on.
-
-**Use**
-
-| Key | |
-|---|---|
-| `enter` | send the reply |
-| `shift-enter` | new line |
-| `ctrl-n` `ctrl-p` | scroll the reply. `cmd-n` `cmd-p` too |
-| `pageup` `pagedown` | scroll a page |
-| `ctrl-r` | reload the reply |
-| `escape` | close. The draft is dropped |
-
-The header shows the session, the folder, and a badge: the agent's name when it's done, or `needs an answer`, `needs permission`, or `error`. It opens for those states only. A password prompt never opens it.
-
-Empty Enter does nothing. While you're writing, another agent finishing doesn't replace your draft. Paste keeps newlines.
-
-**Agents on other machines**
-
-Any `rex hosts` label works. Install the hook there, and run a watcher for it here, where flick runs:
-
-```sh
-flick agent install pi --host hp
-flick agent service local hp      # one watcher per host, restarted when a host drops
-```
-
-**Change it**
-
-```lua
-flick.setup {
-  pickers = {
-    agent = {
-      window  = { width = 900, height = 700, position = "center" },
-      preview = { height = 0.8 },                -- the reply's share of the panel
-      input   = { max_lines = 8, placeholder = "Say something…" },
-      keys    = { ["ctrl-j"] = "preview_down", ["ctrl-k"] = "preview_up" },
-      theme   = { font_size = 15 },
-      footer  = true,
-    },
-  },
-}
-```
-
-Defaults: 760×620, the reply takes 72%, and the box grows to 6 lines.
-
-**Try it without an agent.** In any Rex terminal, pretend to be one:
-
-```sh
-id=${REX_BLOCK#block:}; mkdir -p ~/.cache/flick/agents
-printf '{"harness":"test","cwd":"%s","markdown":"# Hi\\n\\nReply with `echo hello`","at":%s}' \
-  "$PWD" "$(date +%s000)" > ~/.cache/flick/agents/$id.json
-printf '\e]7501;state=done:app=test\e\\'
-```
-
-flick opens. Your reply runs in that terminal. To go again, change state first: `printf '\e]7501;state=working:app=test\e\\'`, then the `done` line.
-
-**How it works**
-
-```
-agent machine                                where flick runs
-pi ──hook──▶ ~/.cache/flick/agents/<block>.json
-   ──OSC 7501 "done"──▶ Rex ──event──▶ watcher ──rex cp──▶ flick open agent <key>
-                        Rex ◀──paste + Enter── picker ◀── you
-```
-
-- **Hook.** `~/.pi/agent/extensions/flick.ts`. In a session you turned on with `alt-t`, when a run settles, it writes the last reply to `~/.cache/flick/agents/`. It does nothing outside Rex.
-- **Watcher.** A Rex script that runs where flick runs, one per host. It copies the hook's file over and opens the picker.
-- **Picker.** Reads that file. Enter sends a Rex paste event, then Enter. Rex adds bracketed paste when the agent asked for it, so newlines stay inside one message.
-
-| | |
-|---|---|
-| `flick agent install pi [--host H]` | install the hook here, or on a Rex host |
-| `flick agent watch [H]` | run a watcher in the foreground |
-| `flick agent service [--remove] [H…]` | watchers at login. systemd on Linux, launchd on macOS |
-
-rex is found through `FLICK_REX`, then `REX_BIN_DIR` (set in Rex terminals), then `PATH`.
-
-**When nothing opens**
-
-```sh
-ls ~/.cache/flick/agents/        # <id>.json: the hook wrote. local--<id>.json: the watcher copied
-journalctl --user -u flick-agent-watch@local -f    # Linux
-tail -f ~/.cache/flick/agent-watch-local.log      # macOS
-```
-
-**Remove**
-
-```sh
-flick agent service --remove local
-rm ~/.pi/agent/extensions/flick.ts
-```
-
 </details>
 
 <details>
@@ -229,9 +146,7 @@ rm ~/.pi/agent/extensions/flick.ts
 
 <br>
 
-[`config/lua/clip.lua`](config/lua/clip.lua). Text, images, and copied files, newest first. Type to filter.
-
-**Set up**
+[`config/lua/clip.lua`](config/lua/clip.lua). Text, images, screenshots, and copied files, newest first.
 
 ```sh
 curl -fsSL https://github.com/aaronshahriari/flick/raw/master/install.sh | sh -s -- --clipboard
@@ -240,32 +155,116 @@ curl -fsSL https://github.com/aaronshahriari/flick/raw/master/install.sh | sh -s
 ```lua
 -- init.lua
 local clip = require("clip")
-clip.opts.paste = true -- macOS: Enter pastes too. Default: Enter only copies
+clip.opts.paste = true   -- macOS: Enter also pastes. Default: Enter only copies
 clip.setup()
 ```
 
-Bind `flick toggle clip`.
+| Key | |
+|---|---|
+| `enter` | macOS: copy (or paste, with `opts.paste`). Linux: paste |
+| `ctrl-y` | copy |
+| `ctrl-o` | open the image, file, or URL |
+| `ctrl-d` | forget the entry (macOS) |
+
+**macOS.** A login item (`flick clip watch`) records the clipboard to `~/.local/state/flick/clipboard-history.json` and keeps images in `clipboard-images/` beside it.
+
+- **Allow it once.** macOS asks whether Flick may read the clipboard. Allow it, or set Flick to Allow in System Settings → Privacy & Security → Paste from Other Apps.
+- **Paste needs Accessibility.** `opts.paste` presses ⌘V for you, which needs Accessibility for Flick. Without it, the entry is still copied.
+- **Screenshot tools work.** Tools like Macshot or CleanShot copy a PNG from a temp folder and replace it with the next shot. flick keeps its own copy, so every screenshot stays in the history. A copied image file shows as an image.
+- **Skipped:** passwords and anything an app marks concealed or transient ([nspasteboard.org](http://nspasteboard.org)), blank text, text over 1 MB, images over 32 MB. It keeps the newest 300.
+
+```sh
+flick clip service on|off|status   # the recorder at login
+flick clip copy 0                  # newest entry back on the clipboard
+flick clip clear                   # forget everything
+```
+
+**Linux.** [Omarchy](https://omarchy.org) already records the clipboard to `~/.local/state/omarchy/clipboard-history.json`. The picker reads that and uses Omarchy's paste commands. Set `clip.opts.history` to read another file in the same format.
+
+</details>
+
+<details>
+<summary><b>Agents</b>: answer coding agents without switching windows</summary>
+
+<br>
+
+[`config/lua/agent.lua`](config/lua/agent.lua). When a coding agent in a [Rex](https://www.superlogical.com/rex/docs/installation) terminal finishes, fails, or asks you something, flick opens with its last reply. Type an answer and press Enter: it lands in the agent's terminal as one message, newlines and all.
+
+Works with [pi](https://github.com/earendil-works/pi). The agent must run directly in a Rex terminal (not in tmux inside one).
+
+**Set up.** Run this from a Rex terminal, so it can find `rex`:
+
+```sh
+curl -fsSL https://github.com/aaronshahriari/flick/raw/master/install.sh | sh -s -- --service --agents
+```
+
+```lua
+-- init.lua
+require("agent").setup()
+```
+
+Running pi sessions need `/reload`.
+
+**Choose which sessions pop up.** It's off until you turn it on, per session. In pi press **`alt-t`** (or type `/flick`, `/flick on`, `/flick off`). pi says `flick: on for this session`, and the session remembers it across `/resume`. `FLICK_NOTIFY=1 pi` turns it on for every session. In Rex, `alt-t` needs Option to send Alt; `/flick` always works.
 
 | Key | |
 |---|---|
-| `enter` | macOS: copy, or paste with `opts.paste`. Linux: paste |
-| `ctrl-y` | copy |
-| `ctrl-o` | open the image, the file, or the URL |
-| `ctrl-d` | forget the entry (macOS) |
+| `enter` | send |
+| `shift-enter` | new line |
+| `ctrl-n` `ctrl-p` | scroll the reply |
+| `pageup` `pagedown` | scroll a page |
+| `ctrl-r` | reload the reply |
+| `escape` | close and drop the draft |
 
-**macOS.** `--clipboard` runs `flick clip service on`: a Flick.app login item, `flick clip watch`, that records the clipboard into `~/.local/state/flick/clipboard-history.json`. macOS has no "clipboard changed" event, so it checks the pasteboard's change counter twice a second and reads the contents only when it moves.
+The header shows the session, the folder, and whether the agent is done, `needs an answer`, `needs permission`, or hit an `error`. A newer reply never replaces a draft you're typing.
 
-- **Privacy.** Newer macOS asks before an app reads the clipboard. The question names Flick. Allow it, or set Flick to Allow under System Settings → Privacy & Security → Paste from Other Apps. A source build is signed ad hoc, so macOS may ask again after a rebuild.
-- **Paste.** `opts.paste` copies the entry and then presses ⌘V for you. That needs Accessibility for Flick. macOS asks the first time. Without it, the entry is still copied.
-- **Skipped.** Passwords, and anything else an app marks as concealed or transient ([nspasteboard.org](http://nspasteboard.org)). Blank text, text over 1 MB, images over 32 MB. It keeps the newest 300.
+**Agents on other machines.** Any `rex hosts` label works:
 
 ```sh
-flick clip service on|off|status
-flick clip copy 0        # newest entry back on the clipboard
-flick clip clear
+flick agent install pi --host hp   # put the hook on hp
+flick agent service hp             # watch hp from here
 ```
 
-**Linux.** Omarchy already records the clipboard into `~/.local/state/omarchy/clipboard-history.json`. The picker reads that file and uses Omarchy's paste and open commands. Point `clip.opts.history` at another file in the same format to use something else.
+**Try it without an agent.** In a Rex terminal:
+
+```sh
+id=${REX_BLOCK#block:}; mkdir -p ~/.cache/flick/agents
+printf '{"harness":"test","cwd":"%s","markdown":"# Hi","at":%s}' "$PWD" "$(date +%s000)" \
+  > ~/.cache/flick/agents/$id.json
+printf '\e]7501;state=working:app=test\e\\'; sleep 1; printf '\e]7501;state=done:app=test\e\\'
+```
+
+**How it works**
+
+```
+pi ──hook──▶ ~/.cache/flick/agents/<block>.json      (only sessions you turned on)
+   ──"done" (OSC 7501)──▶ Rex ──event──▶ watcher ──▶ flick open agent
+                          Rex ◀──paste + Enter── picker ◀── you
+```
+
+- **Hook:** `~/.pi/agent/extensions/flick.ts` writes the last reply when a run settles.
+- **Watcher:** a Rex script at login. It always uses the newest Rex Server build, so Rex updates don't break it.
+- **Picker:** Enter sends your text to that terminal through Rex.
+
+| | |
+|---|---|
+| `flick agent install pi [--host H]` | install the hook here, or on a Rex host |
+| `flick agent watch [H]` | run a watcher in the foreground, to debug |
+| `flick agent service [--remove] [H…]` | watchers at login: one per host on Linux, one for all hosts on macOS |
+
+**Change the panel**
+
+```lua
+flick.setup {
+  pickers = {
+    agent = {
+      window  = { width = 900, height = 700 },
+      preview = { height = 0.8 },                -- the reply's share of the panel
+      input   = { max_lines = 8, placeholder = "Say something…" },
+    },
+  },
+}
+```
 
 </details>
 
@@ -273,26 +272,18 @@ flick clip clear
 
 ## Config
 
-| | |
-|---|---|
-| Entry | `$FLICK_CONFIG`, else `$XDG_CONFIG_HOME/flick/init.lua`, else `~/.config/flick/init.lua` |
-| Modules | beside `init.lua`, or under `lua/`. `require "web"` loads `lua/web.lua` |
-| Log | `~/.cache/flick/flick.log`. Lua `print` goes here |
-| Socket | `~/.cache/flick/flick.sock` |
-| Binary | `~/.local/bin/flick` |
+`~/.config/flick/init.lua` (or `$FLICK_CONFIG`). Saving any `.lua` file in that folder reloads flick; errors show in the popup.
 
 ```
 ~/.config/flick/
-├── init.lua       setup, and which pickers to load
-├── theme.lua      colours, type, sizes
-└── lua/
-    ├── web.lua    bookmarks, h: history, search
-    └── agent.lua  reply to coding agents in Rex
+├── init.lua       settings, and which pickers to load
+├── theme.lua      colours, fonts, sizes
+└── lua/           one file per picker: web.lua, clip.lua, agent.lua, yours
 ```
 
-`themes/night.lua` is `require("themes.night")`. Saving any `.lua` here reloads. Errors show in the popup and the log.
+`require("web")` loads `lua/web.lua`. `require("themes.night")` loads `themes/night.lua`.
 
-### init.lua
+### Settings
 
 ```lua
 flick.setup {
@@ -341,7 +332,7 @@ Override keys: `hotkey` `preview` `footer` `wrap` `window` `theme` `prompt` `pla
 
 **Preview.** `preview = { position = "side", width = 0.42, height = 0.72, scroll = true, visible = true }`. `"above"` stacks the pane over the input at `height` of the whole panel, shrinking if needed to fit a growing composer. This height also applies without a list. `scroll` defaults to on when above, off beside. Visibility inherits from the global config in all modes; use `pickers.agent.preview.visible = true` to opt in when previews are globally hidden. In a picker declaration, geometry goes in `preview_window`; `preview` is the callback.
 
-### Picker
+## Write a picker
 
 One file, loaded from `init.lua`.
 
@@ -411,7 +402,7 @@ Compose mode keeps typing in Rust: no Lua per key. `newline` inserts a line. Ent
 
 The header sits above the pane and does not scroll. It runs on open and on `ctx:refresh()`.
 
-### Helpers
+### Lua helpers
 
 | | |
 |---|---|
@@ -440,17 +431,39 @@ On Linux those call `xdg-open`, `wl-copy` / `wl-paste` (or `xclip`), and `notify
 
 | | |
 |---|---|
-| `flick` | run the daemon |
-| `flick open <picker> [arg]` | show. a filter picker types `arg`; a compose picker gets it as `ctx.arg` |
-| `flick toggle <picker>` | show, or hide if it is showing |
-| `flick hide` | |
-| `flick reload` | reread config |
+| `flick` | run flick (the login item does this) |
+| `flick open <picker> [arg]` | show a picker. `arg` becomes the query, or `ctx.arg` |
+| `flick toggle <picker>` | show, or hide if showing |
+| `flick hide` | hide |
+| `flick reload` | reread the config |
 | `flick list` | picker names |
-| `flick quit` | stop. a login service does not restart a clean exit |
-| `flick agent …` | the agent picker's hook and watchers. See [Agents](#examples) |
-| `flick clip …` | clipboard history on macOS. See [Clipboard](#examples) |
+| `flick quit` | stop. The login item doesn't restart a clean quit |
+| `flick service on\|off\|status` | macOS: start at login. Linux: `install.sh --service` |
+| `flick clip …` | clipboard history. See [Clipboard](#pickers) |
+| `flick agent …` | agent hook and watchers. See [Agents](#pickers) |
 
-A release is a `v*` tag: `git tag v0.2.0 && git push --tags`. CI builds every target and publishes them.
+## Troubleshooting
+
+| | |
+|---|---|
+| Logs | `~/.cache/flick/flick.log`, and `~/.cache/flick/agent-watch-*.log` |
+| Nothing opens | `flick list` shows the pickers flick loaded. A Lua error shows in the popup and the log |
+| Login items | System Settings → General → Login Items should list Flick. `flick service status` |
+| Clipboard is empty | `flick clip service status`, then allow Flick under Privacy & Security → Paste from Other Apps |
+| No agent popup | Turn it on in that pi session (`/flick on`). Then `ls ~/.cache/flick/agents`: `<id>.json` means the hook wrote, `local--<id>.json` means the watcher saw it |
+| Security software | The macOS app is signed with Developer ID `Aaron Shahriari (DLL8574CCP)` and notarized by Apple. Endpoint tools (SentinelOne and the like) can allowlist that Team ID |
+
+## Development
+
+```sh
+cargo build --release              # target/release/flick
+./install.sh --service             # build, and on macOS bundle and install Flick.app
+cargo test
+```
+
+macOS builds are wrapped by [`scripts/bundle-macos.sh`](scripts/bundle-macos.sh) into `Flick.app`: the binary, the icon, the default config, and the login-item plists in [`macos/`](macos). A source build is signed ad hoc.
+
+**Releases.** Push a `v*` tag. [CI](.github/workflows/release.yml) builds macOS (arm64, x86_64) and Linux (x86_64, arm64), signs Flick.app with hardened runtime, notarizes and staples it, and publishes a GitHub release. Signing uses these repository secrets: `MACOS_CERT_P12`, `MACOS_CERT_PASSWORD`, `MACOS_SIGN_IDENTITY`, `ASC_KEY_ID`, `ASC_ISSUER_ID`, `ASC_KEY_P8`. Without them CI ships an ad-hoc signed app.
 
 ---
 
