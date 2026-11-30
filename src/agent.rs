@@ -22,7 +22,8 @@ USAGE:
                                          (systemd on Linux, a Flick.app login
                                          item on macOS)
 
-The hook writes the agent's last reply to ~/.cache/flick/agents/ on its own
+In pi, alt-t (or /flick) turns flick on for that session. The hook then
+writes the agent's last reply to ~/.cache/flick/agents/ on its own
 machine. The watcher runs where flick runs, copies that file over with
 `rex cp`, and runs `flick open agent <key>`. Load the picker in init.lua with
 require(\"agent\").setup(). Only pi has a hook so far.

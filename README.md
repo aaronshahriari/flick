@@ -130,6 +130,8 @@ require("agent").setup()
 
 Pi sessions that are already running need `/reload`. On macOS, run the installer from a Rex terminal, so it can find `rex`.
 
+**Pick which sessions pop up.** It's off for every session until you turn it on. In pi, press `alt-t` (or `/flick`, `/flick on`, `/flick off`) to toggle flick for that session. pi says `flick: on for this session`, and the session remembers it across `/resume`. Turning it off, or quitting pi, deletes the reply file, so the watcher skips that terminal. `FLICK_NOTIFY=1 pi` starts with it on.
+
 **Use**
 
 | Key | |
@@ -193,7 +195,7 @@ pi ──hook──▶ ~/.cache/flick/agents/<block>.json
                         Rex ◀──paste + Enter── picker ◀── you
 ```
 
-- **Hook.** `~/.pi/agent/extensions/flick.ts`. When a run settles, it writes the last reply to `~/.cache/flick/agents/`. It does nothing outside Rex.
+- **Hook.** `~/.pi/agent/extensions/flick.ts`. In a session you turned on with `alt-t`, when a run settles, it writes the last reply to `~/.cache/flick/agents/`. It does nothing outside Rex.
 - **Watcher.** A Rex script that runs where flick runs, one per host. It copies the hook's file over and opens the picker.
 - **Picker.** Reads that file. Enter sends a Rex paste event, then Enter. Rex adds bracketed paste when the agent asked for it, so newlines stay inside one message.
 

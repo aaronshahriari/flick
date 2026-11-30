@@ -331,6 +331,11 @@ if [ "$agents" -eq 1 ]; then
   fi
 fi
 
+# Keep an installed pi hook current.
+if [ "$agents" -eq 0 ] && [ -f "$HOME/.pi/agent/extensions/flick.ts" ]; then
+  "$bin" agent install pi >/dev/null && printf '%-8s %s\n' "pi hook" updated
+fi
+
 # macOS: keep an existing watcher running from the new Flick.app.
 if [ "$agents" -eq 0 ] && [ "$(uname -s)" = Darwin ]; then
   if [ -s "$HOME/.cache/flick/agent-hosts" ] || ls "$HOME"/Library/LaunchAgents/com.flick.agent-watch.*.plist >/dev/null 2>&1; then
