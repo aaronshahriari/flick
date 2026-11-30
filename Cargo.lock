@@ -2061,7 +2061,7 @@ dependencies = [
 
 [[package]]
 name = "flick"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "anyhow",
  "cocoa 0.26.0",

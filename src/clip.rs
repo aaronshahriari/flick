@@ -37,7 +37,9 @@ require(\"clip\").setup().
 
 Skipped: anything a password manager marks concealed or transient
 (org.nspasteboard.ConcealedType and friends), blank text, text over 1 MB,
-images over 32 MB. Keeps the newest 300.
+images over 32 MB. Keeps the newest 300. A PNG that a screenshot tool copies
+from a scratch folder (~/Library, temp) is saved as an image, so the history
+keeps it after the tool replaces the file.
 
 On Linux, Omarchy keeps the history; the picker reads its file instead.";
 
@@ -226,6 +228,9 @@ pub fn record(clip: Clip) -> anyhow::Result<()> {
             if urls.is_empty() {
                 return Ok(());
             }
+            if let Some(png) = scratch_png(&urls) {
+                return record(Clip::Image(png));
+            }
             Entry::Text { text: urls.join("\n"), time }
         }
         Clip::Image(png) => {
@@ -243,6 +248,55 @@ pub fn record(clip: Clip) -> anyhow::Result<()> {
         h.retain(|e| !e.same(&entry));
         h.insert(0, entry);
     })
+}
+
+/// Screenshot tools (Macshot, CleanShot, …) copy the PNG they just saved to
+/// a scratch folder rather than the pixels, and replace it with the next
+/// shot, so a history of paths ends up pointing at nothing. One PNG copied
+/// from a scratch folder (~/Library, the temp dirs) is kept as an image.
+/// PNGs copied anywhere else in Finder stay files.
+fn scratch_png(urls: &[String]) -> Option<Vec<u8>> {
+    let [url] = urls else { return None };
+    let path = url_path(url)?;
+    if !path.to_ascii_lowercase().ends_with(".png") {
+        return None;
+    }
+    let library = format!("{}/Library/", paths::home().display());
+    let temp = format!("{}/", std::env::temp_dir().display().to_string().trim_end_matches('/'));
+    let scratch = path.starts_with(&library)
+        || path.starts_with(&temp)
+        || ["/tmp/", "/private/tmp/", "/var/folders/", "/private/var/folders/"]
+            .iter()
+            .any(|p| path.starts_with(p));
+    if !scratch || std::fs::metadata(&path).ok()?.len() as usize > MAX_IMAGE {
+        return None;
+    }
+    let png = std::fs::read(&path).ok()?;
+    png.starts_with(b"\x89PNG\r\n\x1a\n").then_some(png)
+}
+
+/// file:///a%20b.png → /a b.png
+fn url_path(url: &str) -> Option<String> {
+    let rest = url.strip_prefix("file://")?;
+    let rest = rest.strip_prefix("localhost").unwrap_or(rest);
+    if !rest.starts_with('/') {
+        return None;
+    }
+    let b = rest.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%'
+            && let Some(h) = rest.get(i + 1..i + 3).and_then(|h| u8::from_str_radix(h, 16).ok())
+        {
+            out.push(h);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
 // ── macOS: watch, copy, paste, login item ───────────────────────────────
@@ -364,6 +418,27 @@ mod tests {
         assert_eq!(h.len(), 2);
         let out = serde_json::to_string(&Entry::Text { text: "a".into(), time: Some(5) }).unwrap();
         assert_eq!(out, r#"{"type":"text","text":"a","time":5}"#);
+    }
+
+    #[test]
+    fn scratch_pngs_become_images() {
+        assert_eq!(url_path("file:///a%20b/c.png").as_deref(), Some("/a b/c.png"));
+        assert_eq!(url_path("file://localhost/x.png").as_deref(), Some("/x.png"));
+        assert_eq!(url_path("https://x/y.png"), None);
+
+        let dir = std::env::temp_dir().join(format!("flick shot {}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let png = dir.join("shot 1.png");
+        std::fs::write(&png, b"\x89PNG\r\n\x1a\nrest").unwrap();
+        let not_png = dir.join("fake.png");
+        std::fs::write(&not_png, b"hello").unwrap();
+        let url = |p: &Path| format!("file://{}", p.display().to_string().replace(' ', "%20"));
+
+        assert_eq!(scratch_png(&[url(&png)]).as_deref(), Some(&b"\x89PNG\r\n\x1a\nrest"[..]));
+        assert_eq!(scratch_png(&[url(&not_png)]), None, "not really a PNG");
+        assert_eq!(scratch_png(&[url(&png), url(&png)]), None, "more than one file");
+        assert_eq!(scratch_png(&["file:///Users/me/Pictures/x.png".into()]), None, "not scratch");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
