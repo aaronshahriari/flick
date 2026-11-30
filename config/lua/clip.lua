@@ -61,6 +61,20 @@ local function file_paths(text)
   return #paths > 0 and paths or nil
 end
 
+-- A single copied image file (screenshot tools like Macshot copy the PNG
+-- they saved, not the pixels) shows as an image while the file is there.
+local IMAGE_EXT = { png = true, jpg = true, jpeg = true, gif = true, webp = true, bmp = true, tif = true, tiff = true }
+
+local function image_file(paths)
+  if not paths or #paths ~= 1 then
+    return nil
+  end
+  local ext = (paths[1]:match("%.(%w+)$") or ""):lower()
+  if IMAGE_EXT[ext] and flick.exists(paths[1]) then
+    return paths[1]
+  end
+end
+
 local function file_label(paths)
   if #paths == 1 then
     return paths[1]:match("([^/]+)/?$") or paths[1]
@@ -97,6 +111,7 @@ function M.items()
     local index = i - 1 -- the paste commands look the entry up by this index
     if entry.type == "text" and type(entry.text) == "string" and entry.text:match("%S") then
       local files = file_paths(entry.text)
+      local image = image_file(files)
       local label = files and file_label(files)
       local title = label or one_line(entry.text, TITLE_LIMIT)
       items[#items + 1] = {
@@ -107,7 +122,9 @@ function M.items()
         files = files,
         when = when(entry),
         match = files and table.concat(files, " ") or one_line(entry.text, MATCH_LIMIT),
-        badge = files and (#files == 1 and "file" or "files") or nil,
+        badge = image and "img" or files and (#files == 1 and "file" or "files") or nil,
+        icon = image,
+        image = image,
       }
     elseif entry.type == "image" and type(entry.path) == "string" and entry.path ~= "" then
       items[#items + 1] = {
@@ -232,6 +249,10 @@ function M.preview(item)
   end
   if item.kind == "image" then
     return { image = item.path, title = item.title, meta = meta }
+  end
+  if item.image then
+    meta[#meta + 1] = { "file", item.image }
+    return { image = item.image, title = item.title, meta = meta }
   end
   if item.files then
     return { title = item.title, text = table.concat(item.files, "\n"), mono = true, meta = meta }
