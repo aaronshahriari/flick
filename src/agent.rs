@@ -54,7 +54,7 @@ fn host_arg(h: Option<&str>) -> Option<&str> {
 /// rex usually isn't on it, so `service` bakes in what this finds.
 fn rex_bin() -> anyhow::Result<PathBuf> {
     if let Some(p) = std::env::var_os("FLICK_REX") {
-        return Ok(PathBuf::from(p));
+        return Ok(newest_rex(PathBuf::from(p)));
     }
     let mut dirs: Vec<PathBuf> = std::env::var_os("REX_BIN_DIR").into_iter().map(PathBuf::from).collect();
     if let Some(path) = std::env::var_os("PATH") {
@@ -63,7 +63,53 @@ fn rex_bin() -> anyhow::Result<PathBuf> {
     dirs.into_iter()
         .map(|d| d.join("rex"))
         .find(|p| p.is_file())
+        .map(newest_rex)
         .context("can't find rex. Run this from a Rex terminal, or set FLICK_REX=/path/to/rex")
+}
+
+/// Rex Server keeps each update in its own `…/Versions/<build>/` directory,
+/// and an old build's rex doesn't get the new server's events. Given a path
+/// inside one build, use the same file in the newest build that has it.
+fn newest_rex(p: PathBuf) -> PathBuf {
+    let parts: Vec<_> = p.components().collect();
+    let Some(i) = parts.iter().rposition(|c| c.as_os_str() == "Versions") else { return p };
+    if i + 2 >= parts.len() {
+        return p;
+    }
+    let versions: PathBuf = parts[..=i].iter().collect();
+    let rest: PathBuf = parts[i + 2..].iter().collect();
+    let Ok(rd) = std::fs::read_dir(&versions) else { return p };
+    rd.flatten()
+        .filter_map(|e| {
+            let build: u64 = e.file_name().to_str()?.parse().ok()?;
+            let c = e.path().join(&rest);
+            c.is_file().then_some((build, c))
+        })
+        .max_by_key(|(build, _)| *build)
+        .map(|(_, c)| c)
+        .unwrap_or(p)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::newest_rex;
+
+    #[test]
+    fn picks_the_newest_rex_build() {
+        let root = std::env::temp_dir().join(format!("flick-rex-{}", std::process::id()));
+        for b in ["2116", "2147", "999", "notes"] {
+            let d = root.join("Versions").join(b).join("Rex Server.app/Contents/MacOS");
+            std::fs::create_dir_all(&d).unwrap();
+            if b != "notes" {
+                std::fs::write(d.join("rex"), "").unwrap();
+            }
+        }
+        let old = root.join("Versions/2116/Rex Server.app/Contents/MacOS/rex");
+        let got = newest_rex(old);
+        std::fs::remove_dir_all(&root).ok();
+        assert_eq!(got, root.join("Versions/2147/Rex Server.app/Contents/MacOS/rex"));
+        assert_eq!(newest_rex("/usr/bin/rex".into()), std::path::PathBuf::from("/usr/bin/rex"));
+    }
 }
 
 fn install(args: &[String]) -> anyhow::Result<()> {
