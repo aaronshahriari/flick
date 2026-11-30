@@ -27,7 +27,8 @@ M.opts = {
 
 local function history()
   return M.opts.history
-    or (MAC and (flick.state_dir .. "/clipboard-history.json") or (state .. "/omarchy/clipboard-history.json"))
+    or (MAC and ((flick.state_dir or (state .. "/flick")) .. "/clipboard-history.json")
+      or (state .. "/omarchy/clipboard-history.json"))
 end
 
 local TITLE_LIMIT = 160
