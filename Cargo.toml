@@ -1,6 +1,6 @@
 [package]
 name = "flick"
-version = "0.2.2"
+version = "0.2.3"
 edition = "2024"
 description = "A fast, Lua-configured launcher for macOS and Linux, built on GPUI"
 license = "MIT"
