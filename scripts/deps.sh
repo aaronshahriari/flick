@@ -32,8 +32,8 @@ if [ "$(cat pkg/.rev 2>/dev/null)" != "$stamp" ]; then
   mkdir pkg
   for p in $PKGS; do cp -R ".deps/blood/pkg/$p" pkg/; done
   rm -rf .deps/blood
-  # Their tests need packages flick doesn't use.
-  find pkg -name '*_tests.blood' -delete
+  # Their tests need packages flick doesn't use; the manifests want the files to exist.
+  find pkg -name '*_tests.blood' -exec sh -c 'for f; do : > "$f"; done' _ {} +
   find pkg -name package.blood -exec sed -i.bak '/^ *test_deps:/d' {} +
   find pkg -name '*.bak' -delete
   for p in patches/*.patch; do
