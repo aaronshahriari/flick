@@ -1,0 +1,4 @@
+namespace flick.lua
+
+/// The Lua release in vendor/.
+pub const VERSION: str = "5.4.9"

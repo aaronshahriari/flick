@@ -1,0 +1,179 @@
+/// A plain view of the Lua configuration. The Lua thread builds these from the tables passed to
+/// `flick.setup{}` and `flick.picker()`; the UI only ever sees these structs, never Lua values.
+namespace flick.core
+
+/// sRGB, straight alpha.
+@derive(Copy, Eq, Show)
+pub struct Rgba { pub r: u8, pub g: u8, pub b: u8, pub a: u8 = 255 }
+
+/// The text cursor in the input: a thin line before the character, the character inverted, or a
+/// line under it.
+@derive(Copy, Eq, Show)
+pub enum CursorStyle { Bar, Block, Underline }
+
+@derive(Copy, Eq, Show)
+pub enum SubtitleMode { Below, Inline, Hidden }
+
+/// Defaults are Catppuccin-mocha-ish; everything can be set from Lua.
+@derive(Eq, Show)
+pub struct Theme {
+    pub background: flick.core.Rgba = flick.core.Rgba { r: 0x1e, g: 0x1e, b: 0x2e, a: 0xf0 }
+    pub foreground: flick.core.Rgba = flick.core.Rgba { r: 0xcd, g: 0xd6, b: 0xf4 }
+    pub muted: flick.core.Rgba = flick.core.Rgba { r: 0x7f, g: 0x84, b: 0x9c }
+    pub accent: flick.core.Rgba = flick.core.Rgba { r: 0x89, g: 0xb4, b: 0xfa }
+    pub selection: flick.core.Rgba = flick.core.Rgba { r: 0x31, g: 0x32, b: 0x44 }
+    pub selection_foreground: flick.core.Rgba = flick.core.Rgba { r: 0xcd, g: 0xd6, b: 0xf4 }
+    pub border: flick.core.Rgba = flick.core.Rgba { r: 0x45, g: 0x47, b: 0x5a }
+    pub matched: flick.core.Rgba = flick.core.Rgba { r: 0xf9, g: 0xe2, b: 0xaf }
+    pub preview_background: flick.core.Rgba = flick.core.Rgba { r: 0x18, g: 0x18, b: 0x25, a: 0xa0 }
+    pub error: flick.core.Rgba = flick.core.Rgba { r: 0xf3, g: 0x8b, b: 0xa8 }
+    /// A family name. ".SystemUIFont" is the platform's UI font.
+    pub font: str = ".SystemUIFont"
+    pub mono_font: str = "Menlo"
+    pub font_size: f32 = 14.0
+    pub input_font_size: f32 = 18.0
+    pub row_height: f32 = 44.0
+    pub radius: f32 = 12.0
+    pub border_width: f32 = 1.0
+    pub padding: f32 = 12.0
+    pub blur: bool = true
+    pub subtitle: flick.core.SubtitleMode = .Below
+    pub icon_size: f32 = 18.0
+    pub cursor: flick.core.CursorStyle = .Bar
+}
+
+/// The screen the pointer is on, or the one with the menu bar.
+@derive(Copy, Eq, Show)
+pub enum ScreenSel { Mouse, Main }
+
+/// Where the popup sits. `x` and `y` are fractions of the free space on the chosen screen: 0 is the
+/// left or top edge, 0.5 centred, 1 the right or bottom edge.
+@derive(Copy, Eq, Show)
+pub struct WindowCfg {
+    pub width: f32 = 760.0
+    pub height: f32 = 460.0
+    pub x: f32 = 0.5
+    pub y: f32 = 0.3
+    pub offset_x: f32 = 0.0
+    pub offset_y: f32 = 0.0
+    pub screen: flick.core.ScreenSel = .Mouse
+    /// Size the height to fit this many rows (wins over `height`).
+    pub max_rows: Option<u32> = .None
+}
+
+/// The pane sits beside the list, or stacked over the input.
+@derive(Copy, Eq, Show)
+pub enum PanePosition { Side, Above }
+
+@derive(Copy, Eq, Show)
+pub struct PreviewCfg {
+    pub position: flick.core.PanePosition = .Side
+    /// Side: the fraction of the panel's width the pane takes.
+    pub width: f32 = 0.45
+    /// Above: the fraction of the panel's height the pane takes.
+    pub height: f32 = 0.72
+    /// None: scroll when stacked above, clip when beside the list.
+    pub scroll: Option<bool> = .None
+    pub visible: bool = true
+}
+
+pub fn PreviewCfg.scrolls(p: flick.core.PreviewCfg) -> bool { p.scroll ?? (p.position == .Above) }
+
+/// Filter: one line, and each keystroke filters the list and calls `query()`. Compose: a multi-line
+/// box that never reaches Lua until Enter submits it.
+@derive(Copy, Eq, Show)
+pub enum InputMode { Filter, Compose }
+
+@derive(Eq, Show)
+pub struct InputCfg {
+    pub mode: flick.core.InputMode = .Filter
+    /// The normalized key that inserts a newline in compose mode.
+    pub newline: str = "shift-enter"
+    /// Compose: the box grows to this many lines, then scrolls.
+    pub max_lines: u32 = 6
+}
+
+/// Built-in commands a key can be bound to with `keys = {...}`.
+@derive(Copy, Eq, Show)
+pub enum Builtin {
+    Down, Up, PageDown, PageUp, First, Last, Close, TogglePreview, ClearQuery, Reload
+    PreviewDown, PreviewUp, PreviewPageDown, PreviewPageUp, PreviewTop, PreviewBottom, Noop
+}
+
+/// OnOpen: run the source again every time the picker opens, showing the cached results while it
+/// runs. Never: once per config load. Every: on open, if the last load is older than `secs`.
+@derive(Copy, Eq, Show)
+pub enum Refresh { OnOpen, Never, Every { secs: f64 } }
+
+@derive(Eq, Show)
+pub struct SourceSpec {
+    pub name: str
+    /// When set, this source is only searched when the query starts with the prefix (which is
+    /// stripped before matching), e.g. "h:" for history.
+    pub prefix: Option<str> = .None
+    pub refresh: flick.core.Refresh = .OnOpen
+}
+
+@derive(Eq, Show)
+pub struct ActionSpec { pub key: str, pub label: Option<str> = .None }
+
+@derive(Eq, Show)
+pub struct KeyBind { pub key: str, pub cmd: flick.core.Builtin }
+
+@derive(Eq, Show)
+pub struct PickerSpec {
+    pub name: str
+    pub prompt: str
+    pub placeholder: str = "Search…"
+    pub sources: Vec<flick.core.SourceSpec> = []
+    pub has_query_fn: bool = false
+    pub query_rows_on_top: bool = false
+    /// "enter" first, then alphabetical.
+    pub actions: Vec<flick.core.ActionSpec> = []
+    pub has_preview: bool = false
+    pub has_header: bool = false
+    pub input: flick.core.InputCfg = flick.core.InputCfg {}
+    /// Wins over the global keys while this picker is open.
+    pub keys: Vec<flick.core.KeyBind> = []
+    pub window: flick.core.WindowCfg = flick.core.WindowCfg {}
+    pub theme: flick.core.Theme = flick.core.Theme {}
+    pub preview: flick.core.PreviewCfg = flick.core.PreviewCfg {}
+    /// Show the key-hint bar at the bottom.
+    pub footer: bool = true
+    /// Down on the last row goes to the first, and Up on the first to the last.
+    pub wrap: bool = true
+}
+
+pub fn PickerSpec.compose(p: flick.core.PickerSpec) -> bool { p.input.mode == .Compose }
+
+/// There's a list to filter. Compose mode never shows one: typing doesn't filter.
+pub fn PickerSpec.has_list(p: flick.core.PickerSpec) -> bool {
+    !p.compose() && (!p.sources.is_empty() || p.has_query_fn)
+}
+
+pub fn PickerSpec.has_action(p: flick.core.PickerSpec, key: str) -> bool {
+    for a in p.actions { if a.key == key { return true } }
+    false
+}
+
+pub fn find_key(keys: Vec<flick.core.KeyBind>, key: str) -> Option<flick.core.Builtin> {
+    for k in keys { if k.key == key { return .Some(k.cmd) } }
+    .None
+}
+
+@derive(Eq, Show)
+pub struct Hotkey { pub spec: str, pub picker: str }
+
+@derive(Eq, Show)
+pub struct Config {
+    pub theme: flick.core.Theme = flick.core.Theme {}
+    pub keys: Vec<flick.core.KeyBind> = []
+    pub hotkeys: Vec<flick.core.Hotkey> = []
+    pub pickers: Vec<flick.core.PickerSpec> = []
+}
+
+/// The picker's index in `pickers`.
+pub fn Config.find(c: flick.core.Config, name: str) -> Option<u64> {
+    for i in 0..c.pickers.len() { if c.pickers[i].name == name { return .Some(i) } }
+    .None
+}

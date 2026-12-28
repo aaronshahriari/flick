@@ -1,0 +1,5 @@
+namespace flick.sys
+
+/// The binary, socket and log name, and the base of the app's bundle id. Change this one line to
+/// replace the Rust version instead of living beside it.
+pub const NAME: str = "flick-blood"

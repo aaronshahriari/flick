@@ -1,0 +1,79 @@
+/// Data that crosses from the Lua thread to the UI thread.
+namespace flick.core
+
+/// Points back at the Lua table an item came from, so actions and previews get the user's full
+/// item (with any custom fields) rather than our summary.
+@derive(Copy, Eq, Hash, Show)
+pub struct ItemRef {
+    /// Index into the picker's sources, or `DYNAMIC` for rows from `query()`.
+    pub source: u32
+    /// Bumped every time the source reloads. Lua keeps the current and the previous generation, so
+    /// an action in flight never hits the wrong row.
+    pub version: u32
+    pub index: u32
+}
+
+pub const DYNAMIC: u32 = std.u32.MAX
+
+@derive(Eq, Show)
+pub enum Icon {
+    /// An absolute path to an image file.
+    Image { path: str }
+    /// A glyph or short text.
+    Text { text: str }
+}
+
+@derive(Eq, Show)
+pub struct Item {
+    pub ref: flick.core.ItemRef
+    pub title: str
+    pub subtitle: Option<str> = .None
+    pub badge: Option<str> = .None
+    pub icon: Option<flick.core.Icon> = .None
+    /// What the fuzzy matcher searches: `match` from Lua, else the title.
+    pub haystack: str
+    /// How many leading bytes of `haystack` are the title, so highlights are only drawn where they
+    /// land in the title. 0 when `match` doesn't start with the title.
+    pub title_bytes: u64
+}
+
+pub struct QueryResult {
+    pub items: Vec<flick.core.Item> = []
+    /// Show only these rows, hiding the static sources (e.g. a `!bang`).
+    pub exclusive: bool = false
+}
+
+@derive(Eq, Show)
+pub struct Meta { pub key: str, pub value: str }
+
+@derive(Eq, Show)
+pub struct Preview {
+    /// An absolute path to a file that exists.
+    pub image: Option<str> = .None
+    pub title: Option<str> = .None
+    pub text: Option<str> = .None
+    /// Wins over `text`.
+    pub markdown: Option<str> = .None
+    pub mono: bool = false
+    pub meta: Vec<flick.core.Meta> = []
+}
+
+/// The fixed strip above the pane. Filled on open and on `ctx:refresh()`.
+@derive(Eq, Show)
+pub struct Header {
+    pub title: str = ""
+    pub subtitle: Option<str> = .None
+    pub badge: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct OpenRequest { pub picker: str, pub query: Option<str> = .None }
+
+/// What an action asked for through `ctx`.
+@derive(Eq, Show)
+pub struct Outcome {
+    pub keep_open: bool = false
+    pub set_query: Option<str> = .None
+    pub refresh: bool = false
+    pub open: Option<flick.core.OpenRequest> = .None
+}

@@ -1,0 +1,6 @@
+Package {
+    name: "flick"
+    version: "0.3.0"
+    entry: "flick.main"
+    deps: [Dep { name: "flick.core" }, Dep { name: "flick.sys" }]
+}
