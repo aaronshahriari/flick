@@ -4,6 +4,12 @@ The contract the packages are written against. Names and shapes here are fixed; 
 `needs`/`fails` rows may be added where Blood requires them. If something here can't work in Blood, change it in the
 smallest way and say so in your report.
 
+## Settings
+
+Every field of `Theme`, `WindowCfg`, `PreviewCfg`, `InputCfg` and `PickerSpec` in `core/config.blood` can be set from
+Lua under its own name, globally or per picker (`matched` is `match` in Lua, as in the Rust version). `flick.lua` reads
+all of them, `app/` honours all of them, and a config that sets none of the new ones looks exactly as it does today.
+
 ## flick.core (pure)
 
 `model.blood` and `config.blood` exist. Add:

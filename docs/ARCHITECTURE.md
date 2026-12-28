@@ -40,6 +40,21 @@ The app runs its own loop over `Window.poll_window` and reads raw `HostEvent`s f
 `EV_TEXT`). `ui.Scene` is only for drawing and the mouse. `HostEvent.mods`: bit 0 Cmd, 1 Shift, 2 Alt, 3 Ctrl, and on
 Linux the host swaps them: Ctrl arrives as bit 0 and Super as bit 3. Undo that in one place.
 
+## Speed
+
+Targets on the development PC, optimized build. Each is measured, not assumed; miss one and say so.
+
+| What | Target |
+|---|---|
+| Toggle to first frame, daemon running | under 16 ms |
+| Keystroke to frame, 5000 rows | under 8 ms, worst case |
+| Scoring 5000 rows | under 1 ms |
+| Daemon start to ready | under 250 ms |
+| Idle CPU while hidden | 0 |
+| Memory, speed and binary size | better than the Rust version, measured the same way |
+
+Never wait for Lua to show the window: draw cached rows at once, then replace them when the reload lands.
+
 ## Side by side with the Rust version
 
 Until this replaces it, the binary is `flick-blood`, the app is `Flick Blood.app`

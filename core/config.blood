@@ -40,6 +40,57 @@ pub struct Theme {
     pub subtitle: flick.core.SubtitleMode = .Below
     pub icon_size: f32 = 18.0
     pub cursor: flick.core.CursorStyle = .Bar
+    pub cursor_width: f32 = 2.0
+    /// Drawn over the whole screen behind the panel (Linux). Clear by default.
+    pub scrim: flick.core.Rgba = flick.core.Rgba { r: 0, g: 0, b: 0, a: 0 }
+
+    // Colours that follow another one until they're set.
+    /// Else `accent`.
+    pub cursor_color: Option<flick.core.Rgba> = .None
+    /// Else `accent`.
+    pub prompt: Option<flick.core.Rgba> = .None
+    /// Else `muted`.
+    pub placeholder: Option<flick.core.Rgba> = .None
+    /// Else `muted`.
+    pub subtitle_foreground: Option<flick.core.Rgba> = .None
+    /// Else `muted`.
+    pub badge_foreground: Option<flick.core.Rgba> = .None
+    /// Else no fill.
+    pub badge_background: Option<flick.core.Rgba> = .None
+    /// Else `border`.
+    pub badge_border: Option<flick.core.Rgba> = .None
+    /// Else `muted`.
+    pub footer_foreground: Option<flick.core.Rgba> = .None
+    /// Else `border`. The lines between the input, list, pane and footer.
+    pub divider: Option<flick.core.Rgba> = .None
+
+    // Sizes that follow another one until they're set.
+    /// Else three times `input_font_size`.
+    pub input_height: Option<f32> = .None
+    /// Else `font_size - 2`.
+    pub subtitle_font_size: Option<f32> = .None
+    /// Else `font_size - 3`.
+    pub badge_font_size: Option<f32> = .None
+    /// Else `font_size - 3`.
+    pub footer_font_size: Option<f32> = .None
+    /// Else `font_size - 1`.
+    pub preview_font_size: Option<f32> = .None
+    /// The selected row's corners. Else `radius - 4`, at least 2.
+    pub row_radius: Option<f32> = .None
+
+    pub footer_height: f32 = 30.0
+    /// Between the icon, title and badge of a row, and around the prompt.
+    pub gap: f32 = 10.0
+    /// Above the first row and below the last.
+    pub list_padding: f32 = 6.0
+    /// Between a row's highlight and the panel's edge.
+    pub row_margin: f32 = 6.0
+    pub badge_radius: f32 = 4.0
+    /// Between the image, title, text and meta of the pane.
+    pub preview_gap: f32 = 8.0
+    pub image_radius: f32 = 6.0
+    /// The pane image's height as a fraction of its width.
+    pub image_ratio: f32 = 0.625
 }
 
 /// The screen the pointer is on, or the one with the menu bar.
@@ -91,7 +142,11 @@ pub struct InputCfg {
     pub newline: str = "shift-enter"
     /// Compose: the box grows to this many lines, then scrolls.
     pub max_lines: u32 = 6
+    pub position: flick.core.InputPosition = .Top
 }
+
+@derive(Copy, Eq, Show)
+pub enum InputPosition { Top, Bottom }
 
 /// Built-in commands a key can be bound to with `keys = {...}`.
 @derive(Copy, Eq, Show)
@@ -142,6 +197,14 @@ pub struct PickerSpec {
     pub footer: bool = true
     /// Down on the last row goes to the first, and Up on the first to the last.
     pub wrap: bool = true
+    pub icons: bool = true
+    pub badges: bool = true
+    /// The number of matches beside the input.
+    pub count: bool = true
+    /// Rows can be hovered, clicked and scrolled.
+    pub mouse: bool = true
+    /// A click outside the panel closes it.
+    pub click_outside: bool = true
 }
 
 pub fn PickerSpec.compose(p: flick.core.PickerSpec) -> bool { p.input.mode == .Compose }
