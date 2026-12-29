@@ -1,0 +1,101 @@
+/// Fuzzy matching with fzf's syntax: `foo bar` (all terms), `'exact`, `^prefix`, `suffix$`, `!not`.
+/// Case matters only when the query has a capital.
+namespace flick.core
+
+/// A byte range.
+@derive(Copy, Eq, Show)
+pub struct Span { pub start: u64, pub end: u64 }
+
+priv struct Prep {
+    kind: fuzzy.TermKind
+    negate: bool
+    text: str
+    fold: fuzzy.CaseFold
+    /// Set for every kind but Fuzzy.
+    slot: Option<fuzzy.AnchorSlot>
+}
+
+pub struct Matcher {
+    priv m: fuzzy.Matcher
+    priv terms: Vec<Prep>
+    priv hits: Vec<u64>
+}
+
+pub fn Matcher.new() -> flick.core.Matcher {
+    flick.core.Matcher { m: fuzzy.Matcher.new(.Smart), terms: [], hits: [] }
+}
+
+pub fn Matcher.set_query(mut m: flick.core.Matcher, q: str) {
+    m.terms.clear()
+    for t in move fuzzy.parse_terms(q, .Fuzzy) {
+        if t.text.is_empty() { continue }
+        let fold = fuzzy.fold_of(.Smart, t.text)
+        let slot: Option<fuzzy.AnchorSlot> = if t.kind is .Fuzzy { .None } else { .Some(fuzzy.AnchorSlot.new(t.text, fold)) }
+        m.terms.push(Prep { kind: t.kind, negate: t.negate, text: t.text.clone(), fold, slot })
+    }
+}
+
+pub fn Matcher.is_empty(m: flick.core.Matcher) -> bool { m.terms.is_empty() }
+
+priv fn anchor_of(k: fuzzy.TermKind) -> fuzzy.Anchor {
+    match k {
+        .Fuzzy | .Exact => .Exact
+        .Boundary => .Boundary
+        .Prefix => .Prefix
+        .Suffix => .Suffix
+        .Whole => .Whole
+    }
+}
+
+/// None when a term is missing (or a `!term` is there).
+pub fn Matcher.score(mut m: flick.core.Matcher, item: flick.core.Item) -> Option<i64> {
+    let hay: [u8] = item.haystack
+    let total: i64 = 0
+    for i in 0..m.terms.len() {
+        let hit = match m.terms[i].slot {
+            .None => m.m.score_only_folded(m.terms[i].text, hay, m.terms[i].fold)
+            .Some(s) => m.m.anchored_score(s, hay, anchor_of(m.terms[i].kind))
+        }
+        if m.terms[i].negate {
+            if hit is .Some(_) { return .None }
+            continue
+        }
+        let .Some(s) = hit else { return .None }
+        total += s
+    }
+    .Some(total)
+}
+
+/// Byte ranges of the title to highlight, in order, with neighbours joined.
+pub fn Matcher.highlights(mut m: flick.core.Matcher, item: flick.core.Item) -> Vec<flick.core.Span> {
+    let out: Vec<flick.core.Span> = []
+    if m.terms.is_empty() || item.title_bytes == 0 { return out }
+    let hay: [u8] = item.haystack
+    m.hits.clear()
+    for i in 0..m.terms.len() {
+        if m.terms[i].negate { continue }
+        match m.terms[i].slot {
+            .None => { let _ = m.m.match_indices_folded_into(m.terms[i].text, hay, m.terms[i].fold, mut m.hits) }
+            .Some(s) => {
+                if m.m.anchored_span(s, hay, anchor_of(m.terms[i].kind)) is .Some(sp) {
+                    for b in sp.start..sp.end { m.hits.push(b) }
+                }
+            }
+        }
+    }
+    m.hits.sort()
+    let title: str = item.title
+    for at in m.hits {
+        if at >= item.title_bytes { break }
+        // The matcher may name one byte of a character; cover all of it.
+        let start = title.floor_char_boundary(at)
+        let end = next_boundary(title, start)
+        let n = out.len()
+        if n > 0 && start <= out[n - 1].end {
+            if end > out[n - 1].end { out[n - 1].end = end }
+        } else {
+            out.push(flick.core.Span { start, end })
+        }
+    }
+    out
+}

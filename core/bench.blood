@@ -1,0 +1,38 @@
+/// `blood bench core`. Rows shaped like browser history, the largest list flick ships with.
+namespace flick.core.bench
+
+priv fn rows(n: u64) -> Vec<flick.core.Item> {
+    let out: Vec<flick.core.Item> = []
+    for i in 0..n {
+        let title = "Some page about topic ${i * 7919 % 5000}"
+        out.push(flick.core.Item {
+            ref: flick.core.ItemRef { source: 0, version: 0, index: i.to_u32() }
+            title_bytes: title.len()
+            haystack: "$title https://www.example.com/articles/$i"
+            title: move title
+        })
+    }
+    out
+}
+
+priv fn score(mut b: std.perf.Bencher, query: str) -> u64 {
+    let items = rows(5000)
+    let m = flick.core.Matcher.new()
+    let n: u64 = 0
+    while b.step() {
+        m.set_query(query)
+        for r in items { if m.score(r) is .Some(_) { n += 1 } }
+    }
+    n
+}
+
+pub fn bench_score_5000_one_letter(mut b: std.perf.Bencher) -> u64 { score(mut b, "e") }
+pub fn bench_score_5000_two_terms(mut b: std.perf.Bencher) -> u64 { score(mut b, "exmpl art") }
+pub fn bench_score_5000_no_match(mut b: std.perf.Bencher) -> u64 { score(mut b, "zzqx") }
+
+pub fn bench_markdown_100kb(mut b: std.perf.Bencher) -> u64 {
+    let src = "## Heading\n\nA paragraph with **bold**, *italic* and `code`.\n\n- item\n- item\n\n```\nlet x = 1;\n```\n\n".repeat(1000)
+    let n: u64 = 0
+    while b.step() { n += flick.core.parse_markdown(src).len() }
+    n
+}

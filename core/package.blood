@@ -1,2 +1,9 @@
 /// Plain data and pure logic: no I/O, no Lua, no UI. Everything here has fast unit tests.
-Package { name: "flick.core", caps: [] }
+Package {
+    name: "flick.core"
+    caps: []
+    deps: [
+        Dep { name: "fuzzy", source: .Blood, caps: [] }
+        Dep { name: "md", source: .Blood, caps: [] }
+    ]
+}

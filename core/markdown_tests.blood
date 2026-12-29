@@ -1,0 +1,41 @@
+namespace flick.core
+
+fn texts(src: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for b in parse_markdown(src) {
+        out.push(match b { .Text { text, .. } => text.clone(), .Code { text, .. } => "```$text```", .Rule => "---" })
+    }
+    out
+}
+
+test "the subset" {
+    let src = "# Title\n\nSome **bold** and *it* and `code` and [a link](http://x).\n\n- one\n- two\n  1. nested\n\n```rust\nfn main() {}\n```\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n<div>html</div>\n\n![img](x.png)\n"
+    assert texts(src) == [
+        "Title", "Some bold and it and code and a link.", "• one", "• two", "1. nested"
+        "```fn main() {}```", "```| a | b |\n|---|---|\n| 1 | 2 |```"
+    ]
+    let blocks = parse_markdown(src)
+    let .Text { runs, text, .. } = blocks[1] else { assert false; return }
+    let total: u64 = 0
+    let (bold, italic, code) = (false, false, false)
+    for r in runs { total += r.len; bold = bold || r.bold; italic = italic || r.italic; code = code || r.code }
+    assert total == text.len() && bold && italic && code
+    let .Text { indent, .. } = blocks[4] else { assert false; return }
+    assert indent == 1
+}
+
+test "lists keep their markers and numbers" {
+    assert texts("1. first\n\n2. second\n") == ["1. first", "2. second"]
+    assert texts("- [x] done\n- [ ] not\n") == ["• [x] done", "• [ ] not"]
+    assert texts("- a\n\nafter\n") == ["• a", "after"]
+}
+
+test "quotes, rules, breaks and odd input" {
+    let q = parse_markdown("> said\n\nplain\n")
+    assert q[0] is .Text { quote: true, .. } && q[1] is .Text { quote: false, .. }
+    assert texts("a\n\n---\n\nb") == ["a", "---", "b"]
+    assert texts("one\ntwo  \nthree") == ["one two\nthree"]
+    assert texts("").is_empty() && texts("\n\n  \n").is_empty()
+    assert texts("**open") == ["**open"]
+    assert texts("```\nnever closed") == ["```never closed```"]
+}

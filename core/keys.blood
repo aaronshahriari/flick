@@ -1,0 +1,187 @@
+/// Key names, colours and hotkeys as users write them in Lua.
+namespace flick.core
+
+priv fn key_alias(k: str) -> str {
+    match k {
+        "return" | "cr" => "enter"
+        "esc" => "escape"
+        "bs" => "backspace"
+        _ => k.clone()
+    }
+}
+
+/// One name for the platform key: Cmd on macOS, Super on Linux.
+priv fn mod_alias(m: str) -> str {
+    match m {
+        "option" | "opt" | "meta" => "alt"
+        "command" | "super" | "win" => "cmd"
+        "control" | "ctl" => "ctrl"
+        _ => m.clone()
+    }
+}
+
+/// "alt+enter", "Alt-Return" and "option+cr" are all "alt-enter". Modifiers come out in the order
+/// fn, ctrl, alt, cmd, shift.
+pub fn normalize_key(k: str) -> str {
+    let name = k.trim().lower()
+    let parts = split_key(name)
+    // "-" and "+" themselves.
+    if parts.is_empty() { return name }
+    let last = parts.len() - 1
+    let mods: Vec<str> = []
+    for i in 0..last { mods.push(mod_alias(parts[i])) }
+    let out = ""
+    for m in ["fn", "ctrl", "alt", "cmd", "shift"] {
+        if mods.contains(m) { out.push(m); out.push("-") }
+    }
+    for m in mods {
+        if !(m is "fn" | "ctrl" | "alt" | "cmd" | "shift") { out.push(m); out.push("-") }
+    }
+    out.push(key_alias(parts[last]))
+    out
+}
+
+priv fn split_key(k: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    let from: u64 = 0
+    for i in 0..=k.len() {
+        if i == k.len() || k.byte(i) == '+' || k.byte(i) == '-' {
+            if i > from { parts.push(k[from..i].clone()) }
+            from = i + 1
+        }
+    }
+    parts
+}
+
+/// How the footer shows a key: "⌃T" on macOS, "ctrl T" on Linux, where the usual UI fonts don't
+/// have the symbols.
+pub fn pretty_key(key: str, mac: bool) -> str {
+    let parts = key.split("-")
+    let out = ""
+    for i in 0..parts.len() {
+        let p = parts[i]
+        let last = i + 1 == parts.len()
+        if !mac && i > 0 { out.push(" ") }
+        out.push(if last && p.len() == 1 { p.upper() } else if mac { mac_symbol(p, last) } else { linux_word(p, last) })
+    }
+    out
+}
+
+priv fn mac_symbol(p: str, last: bool) -> str {
+    match p {
+        "ctrl" if !last => "⌃"
+        "alt" if !last => "⌥"
+        "shift" if !last => "⇧"
+        "cmd" if !last => "⌘"
+        "enter" => "↵"
+        "escape" => "esc"
+        "tab" => "⇥"
+        "space" => "␣"
+        "backspace" => "⌫"
+        "up" => "↑"
+        "down" => "↓"
+        "left" => "←"
+        "right" => "→"
+        _ => p.clone()
+    }
+}
+
+priv fn linux_word(p: str, last: bool) -> str {
+    match p {
+        "cmd" if !last => "super"
+        "escape" => "esc"
+        "backspace" => "bksp"
+        _ => p.clone()
+    }
+}
+
+pub fn parse_builtin(s: str) -> Option<flick.core.Builtin> {
+    match s {
+        "down" | "next" => .Some(.Down)
+        "up" | "prev" | "previous" => .Some(.Up)
+        "page_down" => .Some(.PageDown)
+        "page_up" => .Some(.PageUp)
+        "first" | "top" => .Some(.First)
+        "last" | "bottom" => .Some(.Last)
+        "close" | "hide" => .Some(.Close)
+        "toggle_preview" => .Some(.TogglePreview)
+        "clear" | "clear_query" => .Some(.ClearQuery)
+        "reload" => .Some(.Reload)
+        "preview_down" => .Some(.PreviewDown)
+        "preview_up" => .Some(.PreviewUp)
+        "preview_page_down" => .Some(.PreviewPageDown)
+        "preview_page_up" => .Some(.PreviewPageUp)
+        "preview_top" => .Some(.PreviewTop)
+        "preview_bottom" => .Some(.PreviewBottom)
+        "noop" | "none" => .Some(.Noop)
+        _ => .None
+    }
+}
+
+/// Plain platform-standard navigation. Anything vim or emacs flavoured belongs in the user's
+/// `keys = {...}`.
+pub fn default_keys() -> Vec<flick.core.KeyBind> {
+    [
+        flick.core.KeyBind { key: "down", cmd: .Down }
+        flick.core.KeyBind { key: "up", cmd: .Up }
+        flick.core.KeyBind { key: "pagedown", cmd: .PageDown }
+        flick.core.KeyBind { key: "pageup", cmd: .PageUp }
+        flick.core.KeyBind { key: "cmd-up", cmd: .First }
+        flick.core.KeyBind { key: "cmd-down", cmd: .Last }
+        flick.core.KeyBind { key: "escape", cmd: .Close }
+    ]
+}
+
+/// "#rgb", "#rrggbb" or "#rrggbbaa".
+pub fn parse_color(s: str) -> Option<flick.core.Rgba> {
+    let t = s.trim()
+    let hex = if t.starts_with("#") { t[1..t.len()].clone() } else { t }
+    let d: Vec<u8> = []
+    for i in 0..hex.len() {
+        let .Some(v) = hex_digit(hex.byte(i)) else { return .None }
+        d.push(v)
+    }
+    match d.len() {
+        3 => .Some(flick.core.Rgba { r: d[0] * 17, g: d[1] * 17, b: d[2] * 17 })
+        6 => .Some(flick.core.Rgba { r: d[0] * 16 + d[1], g: d[2] * 16 + d[3], b: d[4] * 16 + d[5] })
+        8 => .Some(flick.core.Rgba { r: d[0] * 16 + d[1], g: d[2] * 16 + d[3], b: d[4] * 16 + d[5], a: d[6] * 16 + d[7] })
+        _ => .None
+    }
+}
+
+priv fn hex_digit(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10) }
+    .None
+}
+
+/// A global hotkey. `key` is a normalized name: "g", "space", "f5".
+@derive(Eq, Show)
+pub struct HotkeyCombo {
+    pub cmd: bool = false
+    pub ctrl: bool = false
+    pub alt: bool = false
+    pub shift: bool = false
+    pub key: str
+}
+
+/// "hyper+g" is cmd+ctrl+alt+g and "meh+x" is ctrl+alt+shift+x. "-" separates too.
+pub fn parse_hotkey(spec: str) -> Option<flick.core.HotkeyCombo> {
+    let parts = split_key(spec.trim().lower())
+    if parts.is_empty() { return .None }
+    let last = parts.len() - 1
+    let c = flick.core.HotkeyCombo { key: key_alias(parts[last]) }
+    for i in 0..last {
+        match mod_alias(parts[i]) {
+            "cmd" => c.cmd = true
+            "ctrl" => c.ctrl = true
+            "alt" => c.alt = true
+            "shift" => c.shift = true
+            "hyper" => { c.cmd = true; c.ctrl = true; c.alt = true }
+            "meh" => { c.ctrl = true; c.alt = true; c.shift = true }
+            _ => return .None
+        }
+    }
+    .Some(c)
+}

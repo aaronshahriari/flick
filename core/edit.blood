@@ -1,0 +1,133 @@
+/// The text box. Cursors are byte offsets, always on a character boundary.
+namespace flick.core
+
+@derive(Eq, Show)
+pub struct Edit {
+    pub text: str = ""
+    pub cursor: u64 = 0
+}
+
+pub fn Edit.new(move text: str) -> flick.core.Edit {
+    let cursor = text.len()
+    flick.core.Edit { text: move text, cursor }
+}
+
+/// Replace `from..to` with `s` and put the cursor after it.
+priv fn splice(mut e: flick.core.Edit, from: u64, to: u64, s: str) {
+    let out = std.text.with_capacity(e.text.len() + s.len())
+    out.push(e.text[0..from])
+    out.push(s)
+    out.push(e.text[to..e.text.len()])
+    e.text = move out
+    e.cursor = from + s.len()
+}
+
+pub fn Edit.insert(mut e: flick.core.Edit, s: str) {
+    let at = e.cursor
+    splice(mut e, at, at, s)
+}
+
+/// Replace the text, keeping the cursor where it was if it still fits.
+pub fn Edit.set(mut e: flick.core.Edit, move text: str) {
+    e.cursor = text.floor_char_boundary(std.num.min(e.cursor, text.len()))
+    e.text = move text
+}
+
+/// Apply an editing key. False when `key` isn't one. In compose mode the line keys work on the
+/// current line and up and down move between lines.
+pub fn Edit.key(mut e: flick.core.Edit, key: str, compose: bool) -> bool {
+    let c = e.cursor
+    let n = e.text.len()
+    let start = if compose { line_start(e.text, c) } else { 0 }
+    let end = if compose { line_end(e.text, c) } else { n }
+    match key {
+        "backspace" | "ctrl-h" | "shift-backspace" => { let p = prev_boundary(e.text, c); splice(mut e, p, c, "") }
+        "delete" | "ctrl-d" => { let p = next_boundary(e.text, c); splice(mut e, c, p, "") }
+        "alt-backspace" | "ctrl-w" => { let p = word_start(e.text, c); splice(mut e, p, c, "") }
+        "cmd-backspace" | "ctrl-u" => splice(mut e, start, c, "")
+        // At the end of a line, join the next one.
+        "ctrl-k" => { let to = if compose && c == end { next_boundary(e.text, c) } else { end }; splice(mut e, c, to, "") }
+        "left" | "ctrl-b" => e.cursor = prev_boundary(e.text, c)
+        "right" | "ctrl-f" => e.cursor = next_boundary(e.text, c)
+        "alt-left" => e.cursor = word_start(e.text, c)
+        "alt-right" => e.cursor = word_end(e.text, c)
+        "home" | "cmd-left" | "ctrl-a" => e.cursor = start
+        "end" | "cmd-right" | "ctrl-e" => e.cursor = end
+        "up" if compose => e.cursor = line_up(e.text, c)
+        "down" if compose => e.cursor = line_down(e.text, c)
+        _ => return false
+    }
+    true
+}
+
+/// Pasted text as the box takes it: one line in filter mode, "\n" line ends in compose mode.
+pub fn paste_text(s: str, compose: bool) -> str {
+    if compose { return s.replace("\r\n", "\n").replace("\r", "\n") }
+    s.replace("\n", " ").replace("\r", " ").replace("\t", " ")
+}
+
+pub fn prev_boundary(s: str, at: u64) -> u64 { if at == 0 { 0 } else { s.floor_char_boundary(at - 1) } }
+
+pub fn next_boundary(s: str, at: u64) -> u64 {
+    if at >= s.len() { return s.len() }
+    let i = at + 1
+    while !s.is_char_boundary(i) { i += 1 }
+    i
+}
+
+/// Spaces and the punctuation that splits paths and URLs. Any non-ASCII character is part of a word.
+priv fn is_break(b: u8) -> bool { b == ' ' || b == '\t' || b == '\n' || b == '/' || b == '.' || b == '-' || b == '_' || b == ':' }
+
+pub fn word_start(s: str, at: u64) -> u64 {
+    let i = at
+    while i > 0 && is_break(s.byte(i - 1)) { i -= 1 }
+    while i > 0 && !is_break(s.byte(i - 1)) { i -= 1 }
+    i
+}
+
+pub fn word_end(s: str, at: u64) -> u64 {
+    let i = at
+    while i < s.len() && is_break(s.byte(i)) { i += 1 }
+    while i < s.len() && !is_break(s.byte(i)) { i += 1 }
+    i
+}
+
+pub fn line_start(s: str, at: u64) -> u64 {
+    let i = at
+    while i > 0 && s.byte(i - 1) != '\n' { i -= 1 }
+    i
+}
+
+pub fn line_end(s: str, at: u64) -> u64 {
+    let i = at
+    while i < s.len() && s.byte(i) != '\n' { i += 1 }
+    i
+}
+
+priv fn chars_between(s: str, from: u64, to: u64) -> u64 {
+    let n: u64 = 0
+    let i = from
+    while i < to { i = next_boundary(s, i); n += 1 }
+    n
+}
+
+/// The `col`th character of `from..to`, or `to` if the line is shorter.
+priv fn at_column(s: str, from: u64, to: u64, col: u64) -> u64 {
+    let i = from
+    for _ in 0..col { if i >= to { break }; i = next_boundary(s, i) }
+    std.num.min(i, to)
+}
+
+/// The same column on the line above, or the start of the text from the first line.
+pub fn line_up(s: str, at: u64) -> u64 {
+    let start = line_start(s, at)
+    if start == 0 { return 0 }
+    at_column(s, line_start(s, start - 1), start - 1, chars_between(s, start, at))
+}
+
+/// The same column on the line below, or the end of the text from the last line.
+pub fn line_down(s: str, at: u64) -> u64 {
+    let end = line_end(s, at)
+    if end == s.len() { return end }
+    at_column(s, end + 1, line_end(s, end + 1), chars_between(s, line_start(s, at), at))
+}

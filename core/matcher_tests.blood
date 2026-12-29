@@ -1,0 +1,51 @@
+namespace flick.core
+
+fn item(title: str, hay: str = "") -> Item {
+    let h = if hay.is_empty() { title.clone() } else { hay.clone() }
+    let n: u64 = if h.starts_with(title) { title.len() } else { 0 }
+    Item { ref: ItemRef { source: 0, version: 0, index: 0 }, title: title.clone(), haystack: h, title_bytes: n }
+}
+
+fn hits(q: str, it: Item) -> Vec<str> {
+    let m = Matcher.new()
+    m.set_query(q)
+    let out: Vec<str> = []
+    for s in m.highlights(it) { out.push(it.title[s.start..s.end].clone()) }
+    out
+}
+
+fn found(q: str, title: str) -> bool {
+    let m = Matcher.new()
+    m.set_query(q)
+    m.score(item(title)) is .Some(_)
+}
+
+test "fzf syntax and smart case" {
+    assert found("", "anything") && found("   ", "anything")
+    assert found("gthb", "GitHub") && !found("GB", "github")
+    assert found("hub git", "GitHub") && !found("git lab", "GitHub")
+    assert found("^git", "GitHub") && !found("^hub", "GitHub")
+    assert found("hub$", "GitHub") && !found("git$", "GitHub")
+    assert found("'itH", "GitHub") && !found("'gthb", "GitHub")
+    assert found("!lab", "GitHub") && !found("git !hub", "GitHub")
+}
+
+test "better matches score higher" {
+    let m = Matcher.new()
+    m.set_query("git")
+    let (a, b) = (m.score(item("GitHub")) ?? 0, m.score(item("a grim item tale")) ?? 0)
+    assert a > b
+}
+
+test "highlights land in the title only" {
+    assert hits("hub", item("GitHub")) == ["Hub"]
+    assert hits("gh", item("GitHub")) == ["G", "H"]
+    assert hits("git code", item("GitHub", "GitHub where code lives")) == ["Git"]
+    assert hits("code", item("GitHub", "code GitHub")).is_empty()
+    assert hits("git !lab", item("GitHub")) == ["Git"]
+}
+
+test "highlights cover whole characters" {
+    assert hits("café", item("un café noir")) == ["café"]
+    assert hits("界", item("世界地図")) == ["界"]
+}

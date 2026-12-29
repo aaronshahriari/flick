@@ -1,0 +1,136 @@
+/// A small markdown subset for the preview pane: paragraphs, headings, bold, italic, inline code,
+/// fenced code, lists, links as plain text. Tables show as their source in a code block. Images and
+/// raw HTML are dropped.
+///
+/// The result has no theme in it, so it's parsed once per string and drawn from many times.
+namespace flick.core
+
+@derive(Copy, Eq, Show)
+pub struct Run {
+    pub len: u64
+    pub bold: bool = false
+    pub italic: bool = false
+    pub code: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum TextKind { Paragraph, Heading { level: u8 } }
+
+@derive(Eq, Show)
+pub enum Block {
+    Text {
+        kind: flick.core.TextKind
+        text: str
+        /// Byte lengths that cover all of `text`.
+        runs: Vec<flick.core.Run>
+        /// List nesting depth.
+        indent: u8
+        quote: bool
+    }
+    /// Fenced or indented code, and tables (as their source).
+    Code { text: str, indent: u8 }
+    Rule
+}
+
+priv struct Builder {
+    blocks: Vec<flick.core.Block> = []
+    /// One per open list: the next item's marker number, or None for bullets.
+    lists: Vec<Option<u64>> = []
+    quotes: u64 = 0
+    /// The list marker waiting for its item's first paragraph.
+    marker: str = ""
+}
+
+/// Top-level items sit flush left; each nested list adds a step.
+priv fn Builder.indent(b: Builder) -> u8 {
+    let n = b.lists.len()
+    if n == 0 { 0 } else { std.num.min(n - 1, 255).to_u8() }
+}
+
+priv fn push_run(mut text: str, mut runs: Vec<flick.core.Run>, bytes: [u8], bold: bool, italic: bool, code: bool) {
+    let s = std.text.from_utf8_lossy(bytes).replace("\t", "    ")
+    if s.is_empty() { return }
+    text.push(s)
+    let n = runs.len()
+    if n > 0 && runs[n - 1].bold == bold && runs[n - 1].italic == italic && runs[n - 1].code == code {
+        runs[n - 1].len += s.len()
+    } else {
+        runs.push(flick.core.Run { len: s.len(), bold, italic, code })
+    }
+}
+
+priv fn Builder.text(mut b: Builder, kind: flick.core.TextKind, src: [u8], mut inl: md.Inlines) {
+    let text = std.mem.take(mut b.marker)
+    let runs: Vec<flick.core.Run> = []
+    if !text.is_empty() { runs.push(flick.core.Run { len: text.len() }) }
+    let marker = text.len()
+    let bold: u64 = 0
+    let italic: u64 = 0
+    let image: u64 = 0
+    inl.parse(src) { ev =>
+        match ev {
+            .Image { .. } => image += 1
+            .EndImage => image -= 1
+            _ if image > 0 => {}
+            .Text { text: t } | .Autolink { text: t, .. } => push_run(mut text, mut runs, t, bold > 0, italic > 0, false)
+            .Code { text: t } => push_run(mut text, mut runs, t, bold > 0, italic > 0, true)
+            .Open { tag: .Strong } => bold += 1
+            .Close { tag: .Strong } => bold -= 1
+            .Open { tag: .Em } => italic += 1
+            .Close { tag: .Em } => italic -= 1
+            .Break { kind: how } => push_run(mut text, mut runs, if how == .Hard { "\n" } else { " " }, bold > 0, italic > 0, false)
+            _ => {}
+        }
+    }
+    trim_end(mut text, mut runs)
+    if text.len() < marker || text.trim_view().is_empty() { return }
+    b.blocks.push(.Text { kind, text: move text, runs: move runs, indent: b.indent(), quote: b.quotes > 0 })
+}
+
+/// Cut trailing whitespace from the text and the runs that cover it.
+priv fn trim_end(mut text: str, mut runs: Vec<flick.core.Run>) {
+    let keep = text.trim_end_view().len()
+    let extra = text.len() - keep
+    if extra == 0 { return }
+    text = text[0..keep].clone()
+    while extra > 0 && !runs.is_empty() {
+        let n = runs.len() - 1
+        if runs[n].len > extra { runs[n].len -= extra; return }
+        extra -= runs[n].len
+        runs.truncate(n)
+    }
+}
+
+/// An item with no paragraph of its own (`- ` before a code block) keeps no marker.
+priv fn Builder.block(mut b: Builder, ev: md.Block, batch: md.Batch, mut inl: md.Inlines) {
+    match ev {
+        .Quote { count } => { b.marker = ""; b.quotes += count }
+        .EndQuote { count } => b.quotes -= count
+        .Item { kind, position, task } => {
+            if position is .First { .. } {
+                b.lists.push(match kind { .Bullet => .None, .Ordered { start } => .Some(start) })
+            }
+            b.marker = match kind { .Bullet => "• ", .Ordered { start } => "$start. " }
+            match task { .None => {}, .Checked => b.marker.push("[x] "), .Unchecked => b.marker.push("[ ] ") }
+        }
+        .EndList { count, .. } => { for _ in 0..count { let _ = b.lists.pop() ?? .None }; b.marker = "" }
+        .Heading { level, text } => { b.marker = ""; b.text(.Heading { level: level.to_u8() }, text.slice(batch.text), mut inl) }
+        .Para { text, .. } => b.text(.Paragraph, text.slice(batch.text), mut inl)
+        .Rule => { b.marker = ""; b.blocks.push(.Rule) }
+        .Code { text, .. } | .Table { text, .. } => {
+            b.marker = ""
+            let t = std.text.from_utf8_lossy(text.slice(batch.text)).trim_end().replace("\t", "    ")
+            b.blocks.push(.Code { text: move t, indent: b.indent() })
+        }
+        .Raw { .. } => b.marker = ""
+        .EndItem => {}
+    }
+}
+
+pub fn parse_markdown(src: str) -> Vec<flick.core.Block> {
+    let b = Builder {}
+    md.parse_events(src, .Gfm) { batch, inl =>
+        for ev in batch.events { b.block(ev, batch, mut inl) }
+    }
+    b.blocks
+}

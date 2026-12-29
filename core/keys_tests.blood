@@ -1,0 +1,46 @@
+namespace flick.core
+
+test "key names normalize" {
+    for (raw, want) in [
+        ("Alt+Return", "alt-enter"), ("option-cr", "alt-enter"), ("super+shift+K", "cmd-shift-k")
+        ("shift-ctrl-Esc", "ctrl-shift-escape"), ("-", "-"), ("+", "+"), (" Tab ", "tab"), ("command+up", "cmd-up")
+    ] {
+        assert normalize_key(raw) == want
+    }
+}
+
+test "pretty keys" {
+    assert pretty_key("ctrl-t", false) == "ctrl T"
+    assert pretty_key("cmd-enter", false) == "super enter"
+    assert pretty_key("ctrl-shift-t", true) == "⌃⇧T"
+    assert pretty_key("alt-enter", true) == "⌥↵"
+    assert pretty_key("escape", true) == "esc"
+}
+
+test "colours" {
+    assert parse_color("#fff") == .Some(Rgba { r: 255, g: 255, b: 255 })
+    assert parse_color("#141414e0") == .Some(Rgba { r: 20, g: 20, b: 20, a: 224 })
+    assert parse_color("96CBFE") == .Some(Rgba { r: 150, g: 203, b: 254 })
+    assert parse_color("#12345") is .None
+    assert parse_color("blue") is .None
+    assert parse_color("") is .None
+}
+
+test "hotkeys expand hyper and meh" {
+    assert parse_hotkey("hyper+g") == .Some(HotkeyCombo { cmd: true, ctrl: true, alt: true, key: "g" })
+    assert parse_hotkey("meh-space") == .Some(HotkeyCombo { ctrl: true, alt: true, shift: true, key: "space" })
+    assert parse_hotkey("") is .None
+    assert parse_hotkey("banana+g") is .None
+}
+
+test "commands parse and cross the socket" {
+    let args: Vec<str> = ["open", "agent", "a \"b\"\nc é"]
+    let .Ok(back) = decode_args(encode_args(args)) else { assert false; return }
+    assert back == args
+    let .Ok(c) = parse_command(back) else { assert false; return }
+    assert c == .Open { picker: "agent", query: .Some("a \"b\"\nc é") }
+    assert parse_command(["toggle"]) is .Err(_)
+    assert parse_command([]) is .Err(_)
+    assert parse_command(["dance"]) is .Err(_)
+    assert decode_args("{nope") is .Err(_)
+}

@@ -1,0 +1,58 @@
+namespace flick.core
+
+fn after(text: str, cursor: u64, key: str, compose: bool = false) -> (str, u64) {
+    let e = Edit { text: text.clone(), cursor }
+    assert e.key(key, compose)
+    assert e.text.is_char_boundary(e.cursor)
+    (e.text.clone(), e.cursor)
+}
+
+test "deleting and moving by character keeps UTF-8 whole" {
+    assert after("aé界", 6, "backspace") == ("aé", 3)
+    assert after("aé界", 1, "delete") == ("a界", 1)
+    assert after("aé界", 6, "left") == ("aé界", 3)
+    assert after("aé界", 1, "right") == ("aé界", 3)
+    assert after("", 0, "backspace") == ("", 0)
+    assert after("", 0, "delete") == ("", 0)
+    assert after("x", 1, "right") == ("x", 1)
+}
+
+test "words split on spaces and path punctuation" {
+    assert after("foo/bar baz", 11, "ctrl-w") == ("foo/bar ", 8)
+    assert after("foo/bar ", 8, "ctrl-w") == ("foo/", 4)
+    assert after("foo/", 4, "ctrl-w") == ("", 0)
+    assert after("foo bar", 0, "alt-right") == ("foo bar", 3)
+    assert after("foo bar", 7, "alt-left") == ("foo bar", 4)
+}
+
+test "line keys" {
+    assert after("hello", 3, "ctrl-u") == ("lo", 0)
+    assert after("hello", 3, "ctrl-k") == ("hel", 3)
+    assert after("ab\ncd", 4, "ctrl-u", true) == ("ab\nd", 3)
+    assert after("ab\ncd", 2, "ctrl-k", true) == ("abcd", 2)
+    assert after("ab\ncd", 4, "home", true) == ("ab\ncd", 3)
+    let e = Edit { text: "x", cursor: 1 }
+    assert !e.key("up", false) && !e.key("ctrl-t", false)
+}
+
+test "moving between lines keeps the column" {
+    let s = "abc\nde\n\nfghij"
+    assert line_start(s, 5) == 4 && line_end(s, 5) == 6
+    assert line_up(s, 2) == 0
+    assert line_down(s, 2) == 6
+    assert line_down(s, 6) == 7
+    assert line_down(s, 7) == 8
+    assert line_up(s, 11) == 7
+    assert line_down(s, 11) == s.len()
+    assert line_up(s, 5) == 1
+}
+
+test "paste and set" {
+    assert paste_text("a\r\nb\rc\td", true) == "a\nb\nc\td"
+    assert paste_text("a\nb\tc", false) == "a b c"
+    let e = Edit.new("hello")
+    e.insert(" there")
+    assert e.text == "hello there" && e.cursor == 11
+    e.set("é")
+    assert e.cursor == 2
+}

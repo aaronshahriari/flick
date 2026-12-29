@@ -1,0 +1,38 @@
+/// What `flick …` asks the running daemon, and how it goes over the socket: one JSON array of
+/// strings per line, answered with one line ("ok", a listing, or "err …").
+namespace flick.core
+
+@derive(Eq, Show)
+pub enum Command {
+    Open { picker: str, query: Option<str> }
+    Toggle { picker: str }
+    Hide
+    Reload
+    Quit
+    List
+}
+
+pub fn parse_command(args: Vec<str>) -> Result<flick.core.Command, str> {
+    if args.is_empty() { return .Err("empty command") }
+    match args[0] {
+        "open" => {
+            if args.len() < 2 { return .Err("usage: open <picker> [query]") }
+            .Ok(.Open { picker: args[1].clone(), query: args.get_cloned(2) })
+        }
+        "toggle" => {
+            if args.len() < 2 { return .Err("usage: toggle <picker>") }
+            .Ok(.Toggle { picker: args[1].clone() })
+        }
+        "hide" => .Ok(.Hide)
+        "reload" => .Ok(.Reload)
+        "quit" => .Ok(.Quit)
+        "list" => .Ok(.List)
+        _ => .Err("unknown command \"${args[0]}\"")
+    }
+}
+
+pub fn encode_args(args: Vec<str>) -> str { std.json.encode(args) }
+
+pub fn decode_args(line: str) -> Result<Vec<str>, str> {
+    try { .Ok(std.json.decode<Vec<str>>(line)?) } catch { e => .Err("bad request: ${e.format()}") }
+}
