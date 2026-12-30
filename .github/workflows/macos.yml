@@ -1,0 +1,110 @@
+# Build "Flick Blood.app" for Apple Silicon: test it, use it on screen, sign it with the Developer ID,
+# notarize it. The result is an artifact of the run (Actions, macos, the run, Artifacts); nothing is
+# published.
+name: macos
+
+on:
+  push:
+    branches: [blood]
+    paths-ignore: ["docs/**", "**.md"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos
+  cancel-in-progress: true
+
+jobs:
+  app:
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Blood
+        run: |
+          set -eu
+          v=0.0.25; a=blood-$v-macos-arm64.tar.gz
+          cd "$RUNNER_TEMP"
+          curl -fsSLO "https://github.com/anomalyco/blood/releases/download/v$v/$a"
+          curl -fsSLO "https://github.com/anomalyco/blood/releases/download/v$v/SHA256SUMS.txt"
+          grep "  $a\$" SHA256SUMS.txt | shasum -a 256 -c -
+          mkdir blood && tar -xzf $a -C blood
+          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+          clang --version | head -1
+
+      - name: Dependencies
+        run: scripts/deps.sh && blood pkg fetch
+
+      - name: Test
+        run: blood check && blood test
+
+      - name: Build
+        run: |
+          set -eu
+          mkdir -p build dist
+          blood build flick.main -o build/flick-blood
+          version=$(sed -n 's/^ *version: "\(.*\)"/\1/p' app/package.blood)
+          scripts/bundle-macos.sh build/flick-blood dist "$version"
+          ls -l build/flick-blood; otool -L build/flick-blood
+
+      - name: Sign
+        env:
+          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+        run: |
+          set -euo pipefail
+          kc=$RUNNER_TEMP/signing.keychain-db
+          kcpass=$(openssl rand -hex 16)
+          echo "$MACOS_CERT_P12" | base64 --decode > $RUNNER_TEMP/cert.p12
+          security create-keychain -p "$kcpass" "$kc"
+          security set-keychain-settings -lut 21600 "$kc"
+          security unlock-keychain -p "$kcpass" "$kc"
+          security import $RUNNER_TEMP/cert.p12 -k "$kc" -P "$MACOS_CERT_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$kcpass" "$kc" >/dev/null
+          security list-keychains -d user -s "$kc" $(security list-keychains -d user | tr -d '"')
+          rm $RUNNER_TEMP/cert.p12
+          codesign --force --timestamp --options runtime --keychain "$kc" --sign "$MACOS_SIGN_IDENTITY" "dist/Flick Blood.app"
+          codesign --verify --strict --verbose=2 "dist/Flick Blood.app"
+
+      - name: Use it on screen
+        run: scripts/test-macos.sh "$PWD/dist/Flick Blood.app" "$PWD/pictures"
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: pictures
+          path: pictures
+
+      - name: Notarize
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+        run: |
+          set -euo pipefail
+          app="dist/Flick Blood.app"; zip=dist/Flick-Blood-arm64.zip
+          trap 'rm -f $RUNNER_TEMP/key.p8' EXIT
+          echo "$ASC_KEY_P8" > $RUNNER_TEMP/key.p8
+          ditto -c -k --keepParent "$app" "$zip"
+          xcrun notarytool submit "$zip" --wait \
+            --key $RUNNER_TEMP/key.p8 --key-id "$ASC_KEY_ID" --issuer "$ASC_ISSUER_ID" | tee $RUNNER_TEMP/notary.txt
+          if ! grep -q 'status: Accepted' $RUNNER_TEMP/notary.txt; then
+            id=$(awk '/^ *id:/ {print $2; exit}' $RUNNER_TEMP/notary.txt)
+            xcrun notarytool log "$id" --key $RUNNER_TEMP/key.p8 --key-id "$ASC_KEY_ID" --issuer "$ASC_ISSUER_ID" || true
+            exit 1
+          fi
+          xcrun stapler staple "$app"
+          xcrun stapler validate "$app"
+          spctl --assess --type execute --verbose=2 "$app"
+          rm "$zip"
+          ditto -c -k --keepParent "$app" "$zip"
+          (cd dist && shasum -a 256 Flick-Blood-arm64.zip | tee Flick-Blood-arm64.zip.sha256)
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Flick-Blood-arm64
+          path: dist/Flick-Blood-arm64.zip*
