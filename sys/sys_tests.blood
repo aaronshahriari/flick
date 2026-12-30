@@ -1,0 +1,107 @@
+namespace flick.sys
+
+fn text(b: Vec<u8>) -> str { std.text.from_utf8_lossy(b) }
+
+test "folders and ~" {
+    let d = Dirs { home: "/home/me", config: "/c/flick/init.lua", cache: "/home/me/.cache/flick", state: "/s", exe: "/x", tmp: "/tmp" }
+    assert d.expand("~") == "/home/me" && d.expand("~/a b") == "/home/me/a b" && d.expand("/x~") == "/x~"
+    assert d.config_dir() == "/c/flick"
+    assert d.socket() == "/home/me/.cache/flick/$NAME.sock"
+}
+
+test "run gives output, code and bytes as they are" {
+    provide { std.sys.SystemProcess } {
+        let o = run(Cmd { argv: ["sh", "-c", "printf 'a\\000\\377'; printf oops >&2; exit 3"] })?
+        assert o.code == 3 && text(o.stderr) == "oops"
+        assert o.stdout == [97, 0, 255]
+        assert (try run(Cmd { argv: ["/no/such/program"] })) is .Err(_)
+        assert (try run(Cmd { argv: [] })) is .Err(_)
+        let e = run(Cmd { argv: ["sh", "-c", "echo $$FLICK_A; pwd"], env: [("FLICK_A", "x y=z")], cwd: .Some("/usr") })?
+        assert text(e.stdout) == "x y=z\n/usr\n"
+        assert run(Cmd { argv: ["sh", "-c", "kill -9 $$$$"] })?.code == -1
+    }
+}
+
+test "input bigger than a pipe comes back whole" {
+    provide { std.sys.SystemProcess } {
+        let big: Vec<u8> = Vec.filled(1_000_000, 'x')
+        big[999_999] = 0
+        let o = run(Cmd { argv: ["cat"], input: .Some(big.clone()) })?
+        assert o.stdout == big && o.code == 0
+        // One that never reads, and one that fills stderr first.
+        assert run(Cmd { argv: ["true"], input: .Some(big.clone()) })?.code == 0
+        let e = run(Cmd { argv: ["sh", "-c", "head -c 300000 /dev/zero >&2; cat"], input: .Some(big.clone()) })?
+        assert e.stderr.len() == 300_000 && e.stdout.len() == 1_000_000
+    }
+}
+
+test "spawn doesn't wait, feeds stdin, and reaps" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let dir = std.r#test.TempDir.with_prefix("flick-spawn")?
+        defer std.r#test.TempDir.close(move dir)?
+        let done = std.path.join(dir.path(), "done")
+        let brick: Vec<u8> = Vec.filled(300_000, 'y')
+        let cs = Children.new()
+        let pid = try cs.spawn(Cmd { argv: ["sh", "-c", "cat > \"$$1.tmp\" && mv \"$$1.tmp\" \"$$1\"", "t", done.clone()], input: .Some(brick.clone()) })
+        let bad = try cs.spawn(Cmd { argv: ["/no/such/program"] })
+        Children.join(move cs)
+        assert pid? > 0
+        assert bad is .Err(_)
+        assert read_file(done) == .Some(brick)
+    }
+}
+
+test "files" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("flick files")?
+        defer std.r#test.TempDir.close(move dir)?
+        let p = std.path.join(dir.path(), "a/b c/100%?#.txt")
+        assert read_file(p) is .None && !exists(p) && mtime(p) is .None
+        write_file(p, "one")?
+        write_atomic(p, "two")?
+        assert text(read_file(p) ?? []) == "two" && exists(p) && (mtime(p) ?? 0.0) > 1.0e9
+        assert list_dir(std.path.join(dir.path(), "a/b c")) == ["100%?#.txt"]
+        assert list_dir("/no/such/folder").is_empty()
+        assert (try write_file("/proc/nope/x", "x")) is .Err(_)
+    }
+}
+
+test "encodings" {
+    assert url_encode("a b/é~") == "a%20b%2F%C3%A9~"
+    assert sha1_hex("abc") == "a9993e364706816aba3e25717850c26c9cd0d89d"
+    assert md5_hex("abc") == "900150983cd24fb0d6963f7d28e17f72"
+    assert curl_quote("a\"\nurl = b\\") == "\"a\\\" url = b\\\\\""
+}
+
+test "sqlite reads a database SQLite wrote, WAL and all" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("flick sql")?
+        defer std.r#test.TempDir.close(move dir)?
+        let db = std.path.join(dir.path(), "h%20 #.db")
+        let sql = "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE t(id INTEGER PRIMARY KEY, url TEXT, n REAL, b BLOB); INSERT INTO t VALUES (1,'chrome://x',NULL,x'00ff'),(2,'https://é',2.5,NULL),(13300000000000001,'c',1,NULL);"
+        // Leave the WAL behind, as a running browser does.
+        let made = run(Cmd { argv: ["python3", "-c", "import sqlite3,sys,os\nc=sqlite3.connect(sys.argv[1],isolation_level=None)\nfor s in sys.argv[2].split(';'): c.execute(s)\nos._exit(0)", db.clone(), sql] })?
+        if made.code == 0 {
+            assert exists("$db-wal")
+            let r = sqlite_query(db, "SELECT id, url AS u, n, b FROM t WHERE url NOT LIKE 'chrome://%' AND id IN (?, ?) ORDER BY id DESC", [.Int { v: 2 }, .Int { v: 13300000000000001 }], true, std.sys.temp_dir())?
+            assert r.names == ["id", "u", "n", "b"] && r.rows.len() == 2
+            assert r.rows[0][0] is .Int { v: 13300000000000001 }
+            let .Real { v: n } = r.rows[1][2] else { assert false; return }
+            assert n == 2.5 && r.rows[1][3] is .Null
+            let .Text { v } = r.rows[1][1] else { assert false; return }
+            assert text(v) == "https://é"
+            assert (try sqlite_query(db, "SELECT nope FROM t", [], true, std.sys.temp_dir())) is .Err(_)
+        }
+        assert (try sqlite_query("/no/such.db", "SELECT 1", [], true, std.sys.temp_dir())) is .Err(_)
+        for n in list_dir(std.sys.temp_dir()) { assert !n.starts_with("flick-sqlite-") }
+    }
+}
+
+test "http fails fast when nothing listens" {
+    provide { std.sys.Host } {
+        let t = std.perf.now_ns()
+        assert http_get("http://127.0.0.1:9/json/list", 0.3, []) is .None
+        assert std.perf.now_ns() - t < 400_000_000
+        assert http_get("file:///etc/passwd", 0.3, []) is .None
+    }
+}

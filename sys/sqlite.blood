@@ -1,0 +1,55 @@
+/// Reading SQLite files with Blood's own engine.
+namespace flick.sys
+
+pub enum Cell { Null, Int { v: i64 }, Real { v: f64 }, Text { v: Vec<u8> }, Blob { v: Vec<u8> } }
+
+pub struct Rows { pub names: Vec<str> = [], pub rows: Vec<Vec<flick.sys.Cell>> = [] }
+
+/// Browsers keep their databases locked and half-written, so by default this reads a private copy,
+/// journal and all. `copy = false` reads the live file.
+pub fn sqlite_query(path: str, sql: str, params: Vec<flick.sys.Cell>, copy: bool, tmp: str) -> flick.sys.Rows needs { std.sys.Fs, std.sys.Random } fails { flick.sys.Error } {
+    if !copy { return query(path, sql, params)? }
+    let dir = std.path.join(tmp, "flick-sqlite-${std.text.to_hex(std.sys.Random.bytes(16) ?? [])}")
+    try { std.sys.Fs.create_dir_mode(dir, 0o700)? } catch { std.sys.IoError { path: p, kind } => fail io_msg("can't make $dir", .{ path: p, kind }) }
+    defer { let _ = (try std.sys.Fs.remove_tree(dir)).ok() }
+    let db = std.path.join(dir, "db")
+    try { let _ = std.sys.Fs.copy_file(path, db)? } catch { std.sys.IoError { path: p, kind } => fail io_msg("can't read $path", .{ path: p, kind }) }
+    for suffix in ["-journal", "-wal"] {
+        if flick.sys.exists("$path$suffix") { let _ = (try std.sys.Fs.copy_file("$path$suffix", "$db$suffix")).ok() }
+    }
+    query(db, sql, params)?
+}
+
+priv fn query(path: str, sql: str, params: Vec<flick.sys.Cell>) -> flick.sys.Rows needs { std.sys.Fs } fails { flick.sys.Error } {
+    let binds: Vec<bsqlite.OwnedVal> = []
+    for p in params {
+        binds.push(match p {
+            .Null => .Null
+            .Int { v } => .Int(v)
+            .Real { v } => .Real(v)
+            .Text { v } => .Text(v.clone())
+            .Blob { v } => .Blob(v.clone())
+        })
+    }
+    try {
+        let db = bsqlite.Database.open(path)?
+        defer bsqlite.Database.close(move db)
+        let set = db.query_params(sql, binds.view_of())?
+        let out = flick.sys.Rows {}
+        for c in set.columns { out.names.push(c.name.clone()) }
+        for r in set.rows {
+            let row: Vec<flick.sys.Cell> = Vec.with_capacity(r.vals.len())
+            for v in r.vals {
+                row.push(match v {
+                    .Null => .Null
+                    .Int(i) => .Int { v: i }
+                    .Real(f) => .Real { v: f }
+                    .Text(t) => .Text { v: t.clone() }
+                    .Blob(b) => .Blob { v: b.clone() }
+                })
+            }
+            out.rows.push(move row)
+        }
+        out
+    } catch { e => fail flick.sys.Error { msg: "sqlite: $e" } }
+}

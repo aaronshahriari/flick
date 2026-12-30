@@ -1,0 +1,158 @@
+/// Running other programs. Never through a shell unless the caller's argv is one.
+namespace flick.sys
+
+pub struct Cmd {
+    pub argv: Vec<str>
+    pub cwd: Option<str> = .None
+    /// Added to flick's own environment.
+    pub env: Vec<(str, str)> = []
+    pub input: Option<Vec<u8>> = .None
+}
+
+pub struct Output {
+    pub stdout: Vec<u8> = []
+    pub stderr: Vec<u8> = []
+    /// -1 when a signal killed it.
+    pub code: i32
+}
+
+pub fn Cmd.of(argv: Vec<str>) -> flick.sys.Cmd { flick.sys.Cmd { argv: argv.clone() } }
+
+priv fn io_msg(what: str, e: std.sys.IoError) -> flick.sys.Error {
+    let why = match e.kind {
+        .NotFound => "not found"
+        .Denied | .NotPermitted => "permission denied"
+        .Exists => "already exists"
+        .IsDir => "is a folder"
+        .NotDir => "not a folder"
+        .TimedOut => "timed out"
+        .Other { code } => "error $code"
+        k => "$k"
+    }
+    flick.sys.Error { msg: "$what: $why" }
+}
+
+priv fn command(cmd: flick.sys.Cmd, stdout: std.sys.Stream, stderr: std.sys.Stream) -> std.sys.Command fails { flick.sys.Error } {
+    if cmd.argv.is_empty() || cmd.argv[0].is_empty() { fail flick.sys.Error { msg: "empty command" } }
+    let argv: Vec<str> = []
+    if !cmd.env.is_empty() {
+        // env(1) adds to the environment we pass on, which a Command can only replace.
+        argv.push("/usr/bin/env")
+        for (k, v) in cmd.env { argv.push("$k=$v") }
+    }
+    for a in cmd.argv { argv.push(a.clone()) }
+    let c = std.sys.command(argv[0])
+    for i in 1..argv.len() { std.sys.arg(mut c, argv[i]) }
+    if cmd.cwd is .Some(d) { std.sys.in_dir(mut c, d) }
+    c.stdout = stdout.clone()
+    c.stderr = stderr.clone()
+    c
+}
+
+priv fn exit_code(e: std.sys.Exit) -> i32 { match e { .Code { code } => code.to_i32(), _ => -1 } }
+
+priv const LIMIT: u64 = 1 << 30
+
+/// Run and wait. Input and output move together, so neither side can block the other.
+pub fn run(cmd: flick.sys.Cmd) -> flick.sys.Output needs { std.sys.Process } fails { flick.sys.Error } {
+    let c = command(cmd, .Capture, .Capture)?
+    let .Some(input) = cmd.input else {
+        let out = try { std.sys.run_bytes(c, LIMIT)? } catch { std.sys.IoError { path, kind } => fail io_msg(cmd.argv[0], .{ path, kind }) }
+        return flick.sys.Output { code: exit_code(out.status), stdout: move out.stdout, stderr: move out.stderr }
+    }
+    try {
+        let ch = std.sys.spawn_io(c, .{ stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: false, reset_sigpipe: true })?
+        let (out, err) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+        if (try pump(mut ch, input, mut out, mut err)) is .Err(e) { std.sys.IoChild.abort(move ch); fail e }
+        flick.sys.Output { code: exit_code(std.sys.IoChild.wait(move ch)?), stdout: out.into_vec(), stderr: err.into_vec() }
+    } catch { std.sys.IoError { path, kind } => fail io_msg(cmd.argv[0], .{ path, kind }) }
+}
+
+priv const TICK_NS: u64 = 2_000_000
+
+/// A read that gives None when nothing arrived in time, and 0 at the end.
+priv fn read_out(mut ch: std.sys.IoChild, mut into: std.bytes.Bytes, err: bool, wait_ns: u64) -> Option<u64> fails { std.sys.IoError } {
+    try {
+        .Some(if err { ch.read_stderr_within(mut into, wait_ns)? } else { ch.read_stdout_within(mut into, wait_ns)? })
+    } catch {
+        std.sys.IoError { kind: .TimedOut | .WouldBlock, .. } => .None
+        _ => ?
+    }
+}
+
+priv fn pump(mut ch: std.sys.IoChild, input: [u8], mut out: std.bytes.Bytes, mut err: std.bytes.Bytes) needs { std.sys.Process } fails { std.sys.IoError } {
+    let sent: u64 = 0
+    let writing = true
+    let (out_open, err_open) = (true, true)
+    while writing || out_open || err_open {
+        if writing {
+            if sent < input.len {
+                try { sent += ch.write_some(input[sent..input.len])? } catch {
+                    std.sys.IoError { kind: .WouldBlock, .. } => ()
+                    // It stopped reading. That's its business.
+                    std.sys.IoError { kind: .BrokenPipe, .. } => sent = input.len
+                    _ => ?
+                }
+            }
+            if sent == input.len { ch.close_stdin(); writing = false }
+        }
+        if out_open && read_out(mut ch, mut out, false, TICK_NS)? is .Some(0) { out_open = false }
+        if err_open && read_out(mut ch, mut err, true, if out_open { 0 } else { TICK_NS })? is .Some(0) { err_open = false }
+    }
+}
+
+/// Programs that run on their own. Each has a thread that feeds it its input and reaps it.
+pub linear struct Children { priv threads: Vec<std.sys.Thread<()>> }
+
+pub fn Children.new() -> flick.sys.Children { flick.sys.Children { threads: Vec.new_linear<std.sys.Thread<()>>() } }
+
+/// Start and don't wait. Output goes nowhere. Gives the pid.
+pub fn Children.spawn(mut cs: flick.sys.Children, cmd: flick.sys.Cmd) -> i32 needs { std.sys.Process, std.sys.Threads } fails { flick.sys.Error } {
+    cs.reap()
+    let c = command(cmd, .Null, .Null)?
+    let started = std.sync.Channel.new<Result<u32, std.sys.IoError>>(1)
+    let job = Job { cmd: move c, input: cmd.input.clone(), started: started.sink() }
+    match std.sys.Thread.spawn(move job, .{ name: .Some("flick-child"), stack_bytes: .Some(256 * 1024) }, { move j => supervise(move j) }) {
+        .Ok(t) => cs.threads.push_linear(move t)
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, error } = move e
+            std.sync.Sink.release(move arg.started)
+            std.sync.Channel.release(move started)
+            fail io_msg(cmd.argv[0], error)
+        }
+    }
+    let r = started.recv() ?? Result<u32, std.sys.IoError>.Err(std.sys.io(.Invalid, cmd.argv[0]))
+    std.sync.Channel.release(move started)
+    match move r { .Ok(pid) => pid.to_i32(), .Err(e) => fail io_msg(cmd.argv[0], e) }
+}
+
+/// Forget the ones that ended.
+pub fn Children.reap(mut cs: flick.sys.Children) {
+    let i: u64 = 0
+    while i < cs.threads.len() {
+        if !cs.threads[i].is_finished() { i += 1; continue }
+        if (try cs.threads.swap_remove(i)) is .Ok(t) { std.sys.Thread.join(move t) }
+    }
+}
+
+/// Wait for all of them.
+pub fn Children.join(move cs: flick.sys.Children) {
+    let Children { threads } = move cs
+    threads.drain_with { move t => std.sys.Thread.join(move t) }
+}
+
+priv struct Job { cmd: std.sys.Command, input: Option<Vec<u8>>, started: std.sync.Sink<Result<u32, std.sys.IoError>> }
+
+priv fn supervise(move job: Job) needs { std.sys.Process } {
+    let Job { cmd, input, started } = move job
+    try {
+        let ch = std.sys.spawn_io(cmd, .{ stdin: if input is .Some(_) { .Pipe } else { .Null }, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true })?
+        let _ = started.try_send(.Ok(ch.pid()))
+        if input is .Some(bytes) {
+            try { ch.write_all(bytes)? } catch { std.sys.IoError { .. } => () }
+            ch.close_stdin()
+        }
+        let _ = std.sys.IoChild.wait(move ch)?
+    } catch { std.sys.IoError { path, kind } => { let _ = started.try_send(.Err(.{ path, kind })) } }
+    std.sync.Sink.release(move started)
+}

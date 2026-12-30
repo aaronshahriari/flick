@@ -1,5 +1,87 @@
+/// Where flick keeps things, and its log.
 namespace flick.sys
 
 /// The binary, socket and log name, and the base of the app's bundle id. Change this one line to
 /// replace the Rust version instead of living beside it.
 pub const NAME: str = "flick-blood"
+
+/// Printed to users as is.
+@derive(Eq, Show)
+pub struct Error { pub msg: str }
+
+priv fn env_var(name: str) -> Option<str> needs { std.sys.Env } {
+    let .Some(v) = std.sys.Env.var(name) else { return .None }
+    if v.is_empty() { .None } else { .Some(v) }
+}
+
+/// Worked out once at the start and handed to every thread.
+@derive(Eq, Show)
+pub struct Dirs {
+    pub home: str
+    /// `$FLICK_CONFIG`, else `$XDG_CONFIG_HOME/flick/init.lua`, else `~/.config/flick/init.lua`.
+    pub config: str
+    /// `~/.cache/flick`
+    pub cache: str
+    /// `$XDG_STATE_HOME/flick`, else `~/.local/state/flick`. Kept data that isn't config.
+    pub state: str
+    /// This binary, with symlinks resolved.
+    pub exe: str
+    pub tmp: str
+}
+
+pub fn Dirs.find() -> flick.sys.Dirs needs { std.sys.Env, std.sys.Process } {
+    let home = env_var("HOME") ?? "/"
+    let config_home = env_var("XDG_CONFIG_HOME") ?? std.path.join(home, ".config")
+    let state_home = env_var("XDG_STATE_HOME") ?? std.path.join(home, ".local/state")
+    flick.sys.Dirs {
+        config: env_var("FLICK_CONFIG") ?? std.path.join(config_home, "flick/init.lua")
+        cache: std.path.join(home, ".cache/flick")
+        state: std.path.join(state_home, "flick")
+        exe: std.sys.Process.self_path() ?? NAME
+        tmp: std.sys.temp_dir()
+        home
+    }
+}
+
+pub fn Dirs.config_dir(d: flick.sys.Dirs) -> str { std.path.parent(d.config) ?? "." }
+pub fn Dirs.socket(d: flick.sys.Dirs) -> str { std.path.join(d.cache, "$NAME.sock") }
+pub fn Dirs.log_path(d: flick.sys.Dirs) -> str { std.path.join(d.cache, "$NAME.log") }
+
+/// "~" and "~/x" start at the home folder.
+pub fn Dirs.expand(d: flick.sys.Dirs, p: str) -> str {
+    if p == "~" { return d.home.clone() }
+    if p.starts_with("~/") { "${d.home}/${p[2..p.len()]}" } else { p.clone() }
+}
+
+/// One line to stderr and to the log file.
+pub fn Dirs.log(d: flick.sys.Dirs, msg: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let line = "[${std.sys.Clock.wall().ns / 1_000_000_000}] $msg"
+    std.sys.Stdio.eprintln(line)
+    line.push("\n")
+    try {
+        std.sys.Fs.make_dir_all(d.cache)?
+        let fd = std.sys.Fs.open(d.log_path(), .Append)?
+        defer { let _ = (try std.sys.Fs.close(move fd)).ok() }
+        std.sys.Fs.write_all(fd, line)?
+    } catch { std.sys.IoError { .. } => () }
+}
+
+pub extern service SetEnv {
+    priv fn setenv(name: std.ffi.CStr, value: std.ffi.CStr, overwrite: i32) -> i32 = "setenv"
+}
+
+/// launchd and systemd start us with a bare PATH. Add where Homebrew and ~/.local/bin put tools
+/// that Lua configs run. Call once, before any other thread starts.
+pub fn fix_path(d: flick.sys.Dirs) needs { std.sys.Env, flick.sys.SetEnv } {
+    let parts: Vec<str> = []
+    for p in (env_var("PATH") ?? "").split(":") { if !p.is_empty() { parts.push(p.clone()) } }
+    let extra: Vec<str> = [std.path.join(d.home, ".local/bin")]
+    if std.os.macos() { extra.push("/opt/homebrew/bin"); extra.push("/opt/homebrew/sbin") }
+    for p in ["/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"] { extra.push(p.clone()) }
+    for p in move extra { if !parts.contains(p) { parts.push(move p) } }
+    provide { std.mem.Arena } {
+        try {
+            let _ = SetEnv.setenv(c"PATH", std.ffi.CStr.from_str(std.text.join(parts, ":"))?, 1)
+        } catch { std.Malformed { .. } => () }
+    }
+}

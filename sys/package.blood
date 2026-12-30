@@ -1,1 +1,7 @@
-Package { name: "flick.sys" }
+/// The operating system: paths, log, processes, files, SQLite, HTTP. No Lua, no UI.
+Package {
+    name: "flick.sys"
+    caps: [.Fs, .Env, .Process, .Clock, .Stdio, .Random, .Scheduler]
+    deps: [Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }]
+    ffi: .Some { value: Ffi { symbols: ["setenv"] } }
+}

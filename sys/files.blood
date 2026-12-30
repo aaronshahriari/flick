@@ -1,0 +1,133 @@
+/// Files, hashes and the clipboard, as the Lua API offers them.
+namespace flick.sys
+
+pub fn read_file(p: str) -> Option<Vec<u8>> needs { std.sys.Fs } { (try std.sys.Fs.read(p)).ok() }
+
+/// Makes the folders above it.
+pub fn write_file(p: str, data: [u8]) needs { std.sys.Fs } fails { flick.sys.Error } {
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(p) ?? ".")?
+        std.sys.Fs.write(p, data.to_vec())?
+    } catch { std.sys.IoError { path, kind } => fail io_msg("can't write $p", .{ path, kind }) }
+}
+
+/// Readers see the old file or the new one, never half of it.
+pub fn write_atomic(p: str, data: [u8]) needs { std.sys.Fs } fails { flick.sys.Error } {
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(p) ?? ".")?
+        std.sys.Fs.write_atomic(p, data)?
+    } catch { std.sys.IoError { path, kind } => fail io_msg("can't write $p", .{ path, kind }) }
+}
+
+pub fn exists(p: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(p) ?? false }
+
+/// Unix seconds.
+pub fn mtime(p: str) -> Option<f64> needs { std.sys.Fs } {
+    let r = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(p))
+    if r is .Ok(st) { .Some(st.modified.ns.to_f64() / 1e9) } else { .None }
+}
+
+/// Names, sorted. Empty when there's no such folder.
+pub fn list_dir(p: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    if (try std.sys.Fs.list(p)) is .Ok(entries) { for e in entries { out.push(e.name.clone()) } }
+    out.sort()
+    out
+}
+
+pub fn mkdir(p: str) needs { std.sys.Fs } fails { flick.sys.Error } {
+    try { std.sys.Fs.make_dir_all(p)? } catch { std.sys.IoError { path, kind } => fail io_msg("can't make $p", .{ path, kind }) }
+}
+
+pub fn url_encode(s: [u8]) -> str {
+    let out = ""
+    for b in s {
+        let plain = std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b == '.' || b == '~'
+        if plain { out.push_byte(b) } else { out.push("%"); out.push(HEX[b.to_u64() >> 4]); out.push(HEX[b.to_u64() & 15]) }
+    }
+    out
+}
+
+priv const HEX: [str; 16] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "A", "B", "C", "D", "E", "F"]
+
+pub fn sha1_hex(b: [u8]) -> str {
+    let h = std.crypto.Sha1.new()
+    h.update(b)
+    std.text.to_hex(h.finish().to_vec())
+}
+
+pub fn md5_hex(b: [u8]) -> str { std.text.to_hex(std.crypto.md5(b).to_vec()) }
+
+/// How `flick.open(target, {app=, new=, background=, args=})` opens things. On macOS it's open(1).
+/// On Linux `app` is a command that gets `args` and the target; without it, xdg-open decides.
+pub struct OpenOpts { pub app: Option<str> = .None, pub new: bool = false, pub background: bool = false, pub args: Vec<str> = [] }
+
+pub fn open_cmd(target: str, opts: flick.sys.OpenOpts) -> flick.sys.Cmd {
+    let argv: Vec<str> = []
+    if std.os.macos() {
+        argv.push("/usr/bin/open")
+        if opts.background { argv.push("-g") }
+        if opts.new { argv.push("-n") }
+        if opts.app is .Some(a) { argv.push("-a"); argv.push(a.clone()) }
+        if !target.is_empty() { argv.push(target.clone()) }
+        if !opts.args.is_empty() { argv.push("--args") }
+        for a in opts.args { argv.push(a.clone()) }
+    } else {
+        match opts.app {
+            .Some(a) => { argv.push(a.clone()); for x in opts.args { argv.push(x.clone()) } }
+            .None => argv.push("xdg-open")
+        }
+        if !target.is_empty() { argv.push(target.clone()) }
+    }
+    flick.sys.Cmd { argv }
+}
+
+pub fn notify_cmd(title: str, body: str) -> flick.sys.Cmd {
+    if std.os.macos() {
+        let script = "display notification ${applescript(body)} with title ${applescript(title)}"
+        return flick.sys.Cmd { argv: ["/usr/bin/osascript", "-e", script] }
+    }
+    flick.sys.Cmd { argv: ["notify-send", "--app-name=flick", "--", title.clone(), body.clone()] }
+}
+
+priv fn applescript(s: str) -> str { "\"${s.replace("\\", "\\\\").replace("\"", "\\\"")}\"" }
+
+/// pbcopy, wl-copy or xclip. `wayland` is whether WAYLAND_DISPLAY is set.
+pub fn clipboard_set(text: [u8], wayland: bool) needs { std.sys.Process, std.sys.Threads } fails { flick.sys.Error } {
+    let argv: Vec<str> = if std.os.macos() { ["/usr/bin/pbcopy"] } else if wayland { ["wl-copy"] } else { ["xclip", "-selection", "clipboard"] }
+    // They stay behind to serve the clipboard, so don't wait for their output to close.
+    let cs = flick.sys.Children.new()
+    let r = try cs.spawn(flick.sys.Cmd { argv, input: .Some(text.to_vec()) })
+    flick.sys.Children.join(move cs)
+    let _ = r?
+}
+
+pub fn clipboard_get(wayland: bool) -> Vec<u8> needs { std.sys.Process } fails { flick.sys.Error } {
+    let argv: Vec<str> = if std.os.macos() { ["/usr/bin/pbpaste"] } else if wayland { ["wl-paste", "--no-newline"] } else { ["xclip", "-selection", "clipboard", "-o"] }
+    flick.sys.run(flick.sys.Cmd { argv })?.stdout
+}
+
+pub struct HttpReply { pub status: u32, pub body: Vec<u8> }
+
+/// A GET with the system's curl, which has audited TLS and the user's proxy settings. None when
+/// nothing answered.
+pub fn http_get(url: str, timeout_secs: f64, headers: Vec<(str, str)>) -> Option<flick.sys.HttpReply> needs { std.sys.Process } {
+    // The URL and headers go in as a config on stdin, quoted, so neither can become an option.
+    let conf = "url = ${curl_quote(url)}\n"
+    for (k, v) in headers { conf.push("header = ${curl_quote("$k: $v")}\n") }
+    let argv: Vec<str> = ["curl", "-q", "--silent", "--location", "--proto", "=http,https", "--max-time", "$timeout_secs", "--write-out", "\n%{http_code}", "--config", "-"]
+    let r = try flick.sys.run(flick.sys.Cmd { argv, input: .Some(std.bytes.of_str(conf)) })
+    let .Ok(out) = r else { return .None }
+    if out.code != 0 { return .None }
+    let body = out.stdout.clone()
+    let at = body.len()
+    while at > 0 && body[at - 1] != '\n' { at -= 1 }
+    if at == 0 { return .None }
+    let status = std.text.parse_u64(std.text.from_utf8_lossy(body.view_of()[at..body.len()])) ?? 0
+    body.truncate(at - 1)
+    .Some(flick.sys.HttpReply { status: status.to_u32(), body })
+}
+
+priv fn curl_quote(s: str) -> str {
+    "\"${s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", " ").replace("\r", " ")}\""
+}
