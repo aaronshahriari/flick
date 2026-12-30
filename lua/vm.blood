@@ -1,0 +1,264 @@
+/// One Lua VM and the requests the launcher makes of it. Lives on its own thread, so a slow source
+/// never stalls typing.
+namespace flick.lua
+
+@repr(transparent) @derive(Copy)
+priv struct Vm { priv raw: u64 }
+
+pub extern service Shim {
+    priv fn create() -> Option<Vm> = "fl_new"
+    priv fn close(vm: Vm) = "fl_close"
+    priv fn call(vm: Vm, op: [u8], args: [u8], host: ([u8], [u8], std.ffi.Ctx) -> i32, ctx: std.ffi.Ctx) -> i32 = "fl_call"
+    priv fn reply(vm: Vm, bytes: [u8]) -> i32 = "fl_reply"
+}
+
+pub enum Request {
+    Load
+    Source { picker: str, source: u64, session: u64 }
+    Query { picker: str, query: str, session: u64, seq: u64 }
+    Action { picker: str, key: str, item: Option<flick.core.ItemRef>, query: str, arg: Option<str>, session: u64 }
+    /// `item` is None for a picker with no list: the pane shows one preview.
+    Preview { picker: str, item: Option<flick.core.ItemRef>, arg: Option<str>, session: u64 }
+    Header { picker: str, arg: Option<str>, session: u64 }
+}
+
+/// Echoes what the UI needs to match it to its request.
+pub enum Reply {
+    Load { result: Result<flick.core.Config, str> }
+    Source { picker: str, source: u64, session: u64, result: Result<Vec<flick.core.Item>, str> }
+    Query { picker: str, session: u64, seq: u64, result: Result<flick.core.QueryResult, str> }
+    Action { picker: str, session: u64, result: Result<flick.core.Outcome, str> }
+    Preview { picker: str, item: Option<flick.core.ItemRef>, session: u64, result: Result<Option<flick.core.Preview>, str> }
+    Header { picker: str, session: u64, result: Result<Option<flick.core.Header>, str> }
+}
+
+pub linear struct Runtime {
+    /// None until the first load that worked.
+    priv vm: Option<Vm>
+    priv host: Host
+    priv next_version: u32
+    priv args: std.bytes.Bytes
+    priv out: std.bytes.Bytes
+}
+
+pub fn Runtime.new(dirs: flick.sys.Dirs) -> Runtime needs { std.sys.Env } {
+    Runtime {
+        vm: .None, next_version: 1
+        args: std.bytes.Bytes.new(), out: std.bytes.Bytes.new()
+        host: Host { dirs: dirs.clone(), wayland: std.sys.Env.var("WAYLAND_DISPLAY") is .Some(_), children: flick.sys.Children.new() }
+    }
+}
+
+/// Waits for programs it started with `input` that are still reading it.
+pub fn Runtime.close(move rt: Runtime) needs { Shim } {
+    let Runtime { vm, host, .. } = move rt
+    if vm is .Some(v) { Shim.close(v) }
+    let Host { children, .. } = move host
+    flick.sys.Children.join(move children)
+}
+
+/// Call `op` in runtime.blood with `rt.args`; what it returns lands in `rt.out`.
+priv fn call(mut rt: Runtime, vm: Vm, op: str)
+    needs { Shim, std.sys.Fs, std.sys.Process, std.sys.Threads, std.sys.Clock, std.sys.Stdio, std.sys.Random }
+    fails { flick.sys.Error }
+{
+    let args = std.mem.take(mut rt.args)
+    let out = std.mem.take(mut rt.out)
+    let status = Shim.call(vm, op, args, { name, a, _ctx =>
+        // No name: this is the result.
+        if name.len == 0 { out.clear(); out.push_bytes(a); return 0 }
+        let reply = std.bytes.Bytes.new()
+        match try host_call(mut rt.host, text(name), a, mut reply) {
+            .Ok(_) => { if Shim.reply(vm, reply) == 1 { 0 } else { 1 } }
+            .Err(e) => { let _ = Shim.reply(vm, e.msg); 1 }
+        }
+    }, std.ffi.Ctx.null())
+    rt.args = move args
+    rt.out = move out
+    if status != 0 { fail flick.sys.Error { msg: text(rt.out) } }
+}
+
+/// Answer one request. Bad Lua comes back as `.Err`, never as a trap.
+pub fn Runtime.handle(mut rt: Runtime, req: Request) -> Reply
+    needs { Shim, std.sys.Fs, std.sys.Process, std.sys.Threads, std.sys.Clock, std.sys.Stdio, std.sys.Random }
+{
+    match req {
+        .Load => .Load { result: message(try load(mut rt)) }
+        .Source { picker, source, session } => {
+            let t = std.sys.Clock.now()
+            let result = message(try items(mut rt, picker, source))
+            if result is .Ok(list) {
+                rt.host.dirs.log("$picker: source $source -> ${list.len()} items in ${(std.sys.Clock.now() - t) / 1000}us")
+            }
+            .Source { picker: picker.clone(), source, session, result }
+        }
+        .Query { picker, query, session, seq } => .Query { picker: picker.clone(), session, seq, result: message(try rows(mut rt, picker, query)) }
+        .Action { picker, key, item, query, arg, session } => {
+            .Action { picker: picker.clone(), session, result: message(try act(mut rt, picker, key, item, query, arg)) }
+        }
+        .Preview { picker, item, arg, session } => {
+            .Preview { picker: picker.clone(), item, session, result: message(try preview(mut rt, picker, item, arg)) }
+        }
+        .Header { picker, arg, session } => .Header { picker: picker.clone(), session, result: message(try header(mut rt, picker, arg)) }
+    }
+}
+
+priv fn message<T>(move r: Result<T, flick.sys.Error>) -> Result<T, str> {
+    match move r { .Ok(v) => .Ok(v), .Err(e) => .Err(e.msg) }
+}
+
+/// A fresh VM every time, so a reload starts clean. The old one stays when the new one fails.
+priv fn load(mut rt: Runtime) -> flick.core.Config
+    needs { Shim, std.sys.Fs, std.sys.Process, std.sys.Threads, std.sys.Clock, std.sys.Stdio, std.sys.Random }
+    fails { flick.sys.Error }
+{
+    let .Some(vm) = Shim.create() else { fail flick.sys.Error { msg: "not enough memory for Lua" } }
+    match try load_into(mut rt, vm) {
+        .Ok(c) => {
+            if rt.vm is .Some(old) { Shim.close(old) }
+            rt.vm = .Some(vm)
+            c
+        }
+        .Err(e) => { Shim.close(vm); fail e }
+    }
+}
+
+priv fn load_into(mut rt: Runtime, vm: Vm) -> flick.core.Config
+    needs { Shim, std.sys.Fs, std.sys.Process, std.sys.Threads, std.sys.Clock, std.sys.Stdio, std.sys.Random }
+    fails { flick.sys.Error }
+{
+    rt.args.clear()
+    rt.args.push_str(RUNTIME)
+    call(mut rt, vm, "")?
+
+    let d = rt.host.dirs.clone()
+    rt.args.clear()
+    put_table(mut rt.args, false, 0)
+    for (k, v) in [
+        ("os", if std.os.macos() { "macos" } else { "linux" }), ("home", d.home.clone()), ("config_dir", d.config_dir())
+        ("cache_dir", d.cache.clone()), ("state_dir", d.state.clone()), ("exe", d.exe.clone())
+    ] { put_str(mut rt.args, k); put_str(mut rt.args, v) }
+    put_end(mut rt.args)
+    put_str(mut rt.args, d.config)
+    put_str(mut rt.args, d.config_dir())
+    call(mut rt, vm, "load")?
+    let v = read_all(rt.out)
+    read_config(v[0])?
+}
+
+/// The loaded VM, with `args` empty.
+priv fn ready(mut rt: Runtime, picker: str) -> Vm fails { flick.sys.Error } {
+    let .Some(vm) = rt.vm else { fail flick.sys.Error { msg: "the config hasn't loaded" } }
+    rt.args.clear()
+    put_str(mut rt.args, picker)
+    vm
+}
+
+priv fn take_version(mut rt: Runtime) -> u32 {
+    let v = rt.next_version
+    rt.next_version = if v == std.u32.MAX { 1 } else { v + 1 }
+    v
+}
+
+priv fn items(mut rt: Runtime, picker: str, source: u64) -> Vec<flick.core.Item>
+    needs { Shim, std.sys.Fs, std.sys.Process, std.sys.Threads, std.sys.Clock, std.sys.Stdio, std.sys.Random }
+    fails { flick.sys.Error }
+{
+    let vm = ready(mut rt, picker)?
+    let version = take_version(mut rt)
+    put_int(mut rt.args, source.to_i64())
+    put_int(mut rt.args, version.to_i64())
+    call(mut rt, vm, "source")?
+    let r = Reader {}
+    read_items(rt.out, mut r, source.to_u32(), version, rt.host.dirs.home)
+}
+
+priv fn rows(mut rt: Runtime, picker: str, query: str) -> flick.core.QueryResult
+    needs { Shim, std.sys.Fs, std.sys.Process, std.sys.Threads, std.sys.Clock, std.sys.Stdio, std.sys.Random }
+    fails { flick.sys.Error }
+{
+    let vm = ready(mut rt, picker)?
+    let version = take_version(mut rt)
+    put_str(mut rt.args, query)
+    put_int(mut rt.args, flick.core.DYNAMIC.to_i64())
+    put_int(mut rt.args, version.to_i64())
+    call(mut rt, vm, "query")?
+    let r = Reader {}
+    let list = read_items(rt.out, mut r, flick.core.DYNAMIC, version, rt.host.dirs.home)
+    flick.core.QueryResult { items: list, exclusive: read_value(rt.out, mut r).truthy() }
+}
+
+priv fn act(mut rt: Runtime, picker: str, key: str, item: Option<flick.core.ItemRef>, query: str, arg: Option<str>) -> flick.core.Outcome
+    needs { Shim, std.sys.Fs, std.sys.Process, std.sys.Threads, std.sys.Clock, std.sys.Stdio, std.sys.Random }
+    fails { flick.sys.Error }
+{
+    let vm = ready(mut rt, picker)?
+    put_str(mut rt.args, key)
+    put_ref(mut rt.args, item)
+    put_str(mut rt.args, query)
+    put_opt(mut rt.args, arg)
+    call(mut rt, vm, "action")?
+    let all = read_all(rt.out)
+    let v = all[0]
+    let open = opt_text(v, "ctx", "open")?
+    flick.core.Outcome {
+        keep_open: v.get("keep_open").truthy()
+        set_query: opt_text(v, "ctx", "query")?
+        refresh: v.get("refresh").truthy()
+        open: if open is .Some(p) { .Some(flick.core.OpenRequest { picker: p.clone(), query: opt_text(v, "ctx", "open_query")? }) } else { .None }
+    }
+}
+
+priv fn preview(mut rt: Runtime, picker: str, item: Option<flick.core.ItemRef>, arg: Option<str>) -> Option<flick.core.Preview>
+    needs { Shim, std.sys.Fs, std.sys.Process, std.sys.Threads, std.sys.Clock, std.sys.Stdio, std.sys.Random }
+    fails { flick.sys.Error }
+{
+    let vm = ready(mut rt, picker)?
+    put_ref(mut rt.args, item)
+    put_opt(mut rt.args, arg)
+    call(mut rt, vm, "preview")?
+    let all = read_all(rt.out)
+    let v = all[0]
+    if v.is_nil() { return .None }
+    let image = opt_text(v, "preview", "image")?
+    let path = if image is .Some(p) { rt.host.dirs.expand(p) } else { "" }
+    .Some(flick.core.Preview {
+        image: if !path.is_empty() && flick.sys.exists(path) { .Some(path) } else { .None }
+        title: opt_text(v, "preview", "title")?
+        text: opt_text(v, "preview", "text")?
+        markdown: opt_text(v, "preview", "markdown")?
+        mono: v.get("mono").truthy()
+        meta: read_meta(v.get("meta"))?
+    })
+}
+
+/// `meta = { { "Kind", "bookmark" }, { "Added", "2024-01-01" } }`, or a map.
+priv fn read_meta(v: Value) -> Vec<flick.core.Meta> fails { flick.sys.Error } {
+    let out: Vec<flick.core.Meta> = []
+    if v is .Table { list, .. } {
+        for row in list {
+            if row is .Table { list: pair, .. } && pair.len() >= 2 {
+                out.push(flick.core.Meta { key: pair[0].as_text() ?? "", value: pair[1].as_text() ?? "" })
+            } else { fail flick.sys.Error { msg: "preview.meta: each entry must be { key, value }" } }
+        }
+        if out.is_empty() { for (key, value) in pairs_of(v, "preview.meta")? { out.push(flick.core.Meta { key: key.clone(), value: value.clone() }) } }
+    }
+    out
+}
+
+priv fn header(mut rt: Runtime, picker: str, arg: Option<str>) -> Option<flick.core.Header>
+    needs { Shim, std.sys.Fs, std.sys.Process, std.sys.Threads, std.sys.Clock, std.sys.Stdio, std.sys.Random }
+    fails { flick.sys.Error }
+{
+    let vm = ready(mut rt, picker)?
+    put_opt(mut rt.args, arg)
+    call(mut rt, vm, "header")?
+    let all = read_all(rt.out)
+    let v = all[0]
+    if v.is_nil() { return .None }
+    .Some(flick.core.Header {
+        title: opt_text(v, "header", "title")? ?? ""
+        subtitle: opt_text(v, "header", "subtitle")?
+        badge: opt_text(v, "header", "badge")?
+    })
+}

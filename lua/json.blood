@@ -1,0 +1,81 @@
+/// `flick.json`: JSON straight to and from the wire.
+namespace flick.lua
+
+priv const MAX_DEPTH: u64 = 128
+
+/// Null becomes nil, integers stay integers, and arrays stay arrays when written back.
+priv fn json_to_wire(src: [u8], mut out: std.bytes.Bytes) fails { flick.sys.Error } {
+    try {
+        let p = std.json.Pull.new(src)
+        let scratch = std.bytes.Bytes.new()
+        json_value(mut p, mut scratch, mut out, 0)?
+        if !p.at_end() { fail flick.sys.Error { msg: "json: unexpected text after the value" } }
+    } catch {
+        std.json.Bad { at, field, expected, found } => fail flick.sys.Error { msg: "json: ${std.json.Bad { at, field, expected, found }.format_in(src)}" }
+        _ => ?
+    }
+}
+
+priv fn json_value(mut p: std.json.Pull, mut scratch: std.bytes.Bytes, mut out: std.bytes.Bytes, depth: u64) fails { std.json.Bad, flick.sys.Error } {
+    if depth > MAX_DEPTH { fail flick.sys.Error { msg: "json: nested too deeply" } }
+    match p.peek_kind()? {
+        .Null => { p.read_null()?; put_nil(mut out) }
+        .Bool => put_bool(mut out, p.read_bool()?)
+        .Str => put_bytes(mut out, p.read_str_bytes(mut scratch)?)
+        .Number => {
+            let raw = p.read_raw()?
+            let whole: Option<i64> = try std.num.parse_i64_bytes(raw)
+            if whole is .Some(i) { put_int(mut out, i) } else { put_num(mut out, std.num.parse_f64_bytes(raw) ?? 0.0) }
+        }
+        .Array => {
+            p.enter_array()?
+            // The count goes in once it's known.
+            put_table(mut out, true, 0)
+            let at = out.len() - 4
+            let n: u32 = 0
+            while p.next_elem_kind()? is .Some(_) { json_value(mut p, mut scratch, mut out, depth + 1)?; n += 1 }
+            out.put_u32_le(at, n)
+            put_end(mut out)
+        }
+        .Object => {
+            p.enter_object()?
+            put_table(mut out, false, 0)
+            while p.next_field_key_bytes(mut scratch)? is .Some(k) { put_bytes(mut out, k); json_value(mut p, mut scratch, mut out, depth + 1)? }
+            put_end(mut out)
+        }
+    }
+}
+
+/// A table with a list part is an array and one without is an object, its keys sorted.
+priv fn value_to_json(v: flick.lua.Value, mut out: std.bytes.Bytes) fails { flick.sys.Error } {
+    match v {
+        .Nil => out.push_str("null")
+        .Bool { v: b } => out.push_str(if b { "true" } else { "false" })
+        .Int { v: i } => out.push_i64(i)
+        .Num { v: f } => if std.f64.is_finite(f) { let s = "$f"; out.push_str(s); if !s.contains(".") && !s.contains("e") { out.push_str(".0") } } else { out.push_str("null") }
+        .Str { v: s } => std.json.push_str(mut out, text(s))
+        .Other { kind } => fail flick.sys.Error { msg: "json: can't write a $kind" }
+        .Table { array, list, rest } => {
+            if array || !list.is_empty() {
+                out.push_str("[")
+                for i in 0..list.len() { if i > 0 { out.push_str(",") }; value_to_json(list[i], mut out)? }
+                out.push_str("]")
+                return
+            }
+            let keys: Vec<(str, u64)> = []
+            for i in 0..rest.len() {
+                let .Some(k) = rest[i].key.as_text() else { fail flick.sys.Error { msg: "json: a key can't be a ${kind_of(rest[i].key)}" } }
+                keys.push((k, i))
+            }
+            keys.sort_by { a, b => std.text.cmp(a.0, b.0) }
+            out.push_str("{")
+            for i in 0..keys.len() {
+                if i > 0 { out.push_str(",") }
+                std.json.push_str(mut out, keys[i].0)
+                out.push_str(":")
+                value_to_json(rest[keys[i].1].value, mut out)?
+            }
+            out.push_str("}")
+        }
+    }
+}

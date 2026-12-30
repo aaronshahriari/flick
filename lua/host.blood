@@ -1,0 +1,180 @@
+/// The `flick.*` functions that need the operating system. They run on the Lua thread, never the
+/// UI's.
+namespace flick.lua
+
+/// What they work with.
+pub linear struct Host {
+    priv dirs: flick.sys.Dirs
+    priv wayland: bool
+    priv children: flick.sys.Children
+}
+
+/// Run `name` and write its results to `out`.
+priv fn host_call(mut h: Host, name: str, args: [u8], mut out: std.bytes.Bytes)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Threads, std.sys.Clock, std.sys.Stdio, std.sys.Random }
+    fails { flick.sys.Error }
+{
+    // Big strings skip the general reader.
+    if name == "json.decode" {
+        if args.len < 5 || args[0] != STR { fail flick.sys.Error { msg: "json.decode: expected a string" } }
+        json_to_wire(args[5..args.len], mut out)?
+        return
+    }
+    let a = Args { name: name.clone(), v: read_all(args) }
+    match name {
+        "log" => h.dirs.log("[lua] ${a.text(0)?}")
+        "expand" => put_str(mut out, h.dirs.expand(a.text(0)?))
+        "normalize_key" => put_str(mut out, flick.core.normalize_key(a.text(0)?))
+
+        "open" => {
+            let o = a.table(1)?
+            let argv: Vec<str> = []
+            for x in list_of(o.get("args")) { if x.as_text() is .Some(s) { argv.push(s) } }
+            let opts = flick.sys.OpenOpts { app: opt_text(o, "opts", "app")?, new: o.get("new").truthy(), background: o.get("background").truthy(), args: argv }
+            put_int(mut out, h.children.spawn(flick.sys.open_cmd(a.text(0)?, opts))?.to_i64())
+        }
+        "spawn" => put_int(mut out, h.children.spawn(command_of(a, h.dirs)?)?.to_i64())
+        "run" => {
+            let r = flick.sys.run(command_of(a, h.dirs)?)?
+            put_bytes(mut out, r.stdout)
+            put_int(mut out, r.code.to_i64())
+            put_bytes(mut out, r.stderr)
+        }
+        "osascript" => {
+            if !std.os.macos() { fail flick.sys.Error { msg: "flick.osascript is macOS-only" } }
+            let argv: Vec<str> = ["/usr/bin/osascript"]
+            if !a.at(1).is_nil() { argv.push("-l"); argv.push(a.text(1)?) }
+            argv.push("-e")
+            argv.push(a.text(0)?)
+            let r = flick.sys.run(flick.sys.Cmd { argv })?
+            let end = r.stdout.len()
+            while end > 0 && r.stdout[end - 1] <= ' ' { end -= 1 }
+            put_bytes(mut out, r.stdout.view_of()[0..end])
+            put_int(mut out, r.code.to_i64())
+        }
+        "notify" => {
+            let body = if a.at(1).is_nil() { "" } else { a.text(1)? }
+            let _ = h.children.spawn(flick.sys.notify_cmd(a.text(0)?, body))?
+        }
+
+        "read_file" => if flick.sys.read_file(h.dirs.expand(a.text(0)?)) is .Some(b) { put_bytes(mut out, b) } else { put_nil(mut out) }
+        "write_file" => flick.sys.write_file(h.dirs.expand(a.text(0)?), a.bytes(1)?)?
+        "exists" => put_bool(mut out, flick.sys.exists(h.dirs.expand(a.text(0)?)))
+        "mtime" => if flick.sys.mtime(h.dirs.expand(a.text(0)?)) is .Some(t) { put_num(mut out, t) } else { put_nil(mut out) }
+        "list_dir" => {
+            let names = flick.sys.list_dir(h.dirs.expand(a.text(0)?))
+            put_table(mut out, false, names.len())
+            for n in names { put_str(mut out, n) }
+            put_end(mut out)
+        }
+        "mkdir" => flick.sys.mkdir(h.dirs.expand(a.text(0)?))?
+
+        "url_encode" => put_str(mut out, flick.sys.url_encode(a.bytes(0)?))
+        "sha1" => put_str(mut out, flick.sys.sha1_hex(a.bytes(0)?))
+        "md5" => put_str(mut out, flick.sys.md5_hex(a.bytes(0)?))
+
+        "json.read" => if flick.sys.read_file(h.dirs.expand(a.text(0)?)) is .Some(b) { json_to_wire(b, mut out)? } else { put_nil(mut out) }
+        "json.encode" => {
+            let b = std.bytes.Bytes.new()
+            value_to_json(a.at(0), mut b)?
+            let s = text(b)
+            put_str(mut out, if a.at(1).truthy() { std.json.format_pretty(s) ?? s } else { s })
+        }
+
+        "sqlite" => {
+            let params: Vec<flick.sys.Cell> = []
+            for p in list_of(a.at(2)) {
+                params.push(match p {
+                    .Int { v } => .Int { v }
+                    .Num { v } => .Real { v }
+                    .Bool { v } => .Int { v: if v { 1 } else { 0 } }
+                    .Str { v } => .Text { v: v.clone() }
+                    _ => .Null
+                })
+            }
+            let copy = opt_bool(a.table(3)?, "copy") ?? true
+            put_rows(mut out, flick.sys.sqlite_query(h.dirs.expand(a.text(0)?), a.text(1)?, params, copy, h.dirs.tmp)?)
+        }
+        "http.get" => {
+            let o = a.table(1)?
+            let timeout = (opt_num(o, "opts", "timeout")? ?? 5.0).to_f64()
+            match flick.sys.http_get(a.text(0)?, timeout, pairs_of(o.get("headers"), "headers")?) {
+                .Some(r) => { put_bytes(mut out, r.body); put_int(mut out, r.status.to_i64()) }
+                .None => { put_nil(mut out); put_int(mut out, 0) }
+            }
+        }
+        "clipboard.set" => flick.sys.clipboard_set(a.bytes(0)?, h.wayland)?
+        "clipboard.get" => put_bytes(mut out, flick.sys.clipboard_get(h.wayland)?)
+        _ => fail flick.sys.Error { msg: "flick has no function $name" }
+    }
+}
+
+/// The arguments of one call. Missing ones are nil, as in Lua.
+priv struct Args { name: str, v: Vec<flick.lua.Value> }
+
+priv fn Args.at(a: Args, i: u64) -> flick.lua.Value { a.v.get_cloned(i) ?? .Nil }
+
+priv fn Args.text(a: Args, i: u64) -> str fails { flick.sys.Error } {
+    let .Some(s) = a.at(i).as_text() else { fail wrong("${a.name}: argument ${i + 1}", "string", a.at(i)) }
+    s
+}
+
+/// Any bytes, not only UTF-8.
+priv fn Args.bytes(a: Args, i: u64) -> Vec<u8> fails { flick.sys.Error } {
+    if a.at(i) is .Str { v } { return v.clone() }
+    std.bytes.of_str(a.text(i)?)
+}
+
+priv fn Args.table(a: Args, i: u64) -> flick.lua.Value fails { flick.sys.Error } {
+    let _ = check_table(a.at(i), "${a.name}: argument ${i + 1}")?
+    a.at(i)
+}
+
+priv fn list_of(v: flick.lua.Value) -> Vec<flick.lua.Value> { if v is .Table { list, .. } { list.clone() } else { [] } }
+
+/// `{ key = "value" }`, sorted by key.
+priv fn pairs_of(v: flick.lua.Value, what: str) -> Vec<(str, str)> fails { flick.sys.Error } {
+    let out: Vec<(str, str)> = []
+    if check_table(v, what)? && v is .Table { rest, .. } {
+        for p in rest {
+            let .Some(k) = p.key.as_text() else { continue }
+            let .Some(s) = p.value.as_text() else { fail wrong("$what.$k", "string", p.value) }
+            out.push((k, s))
+        }
+    }
+    out.sort_by { a, b => std.text.cmp(a.0, b.0) }
+    out
+}
+
+/// `(cmd, { input =, cwd =, env = })`. A string runs through `/bin/sh -c`; a table is argv.
+priv fn command_of(a: Args, dirs: flick.sys.Dirs) -> flick.sys.Cmd fails { flick.sys.Error } {
+    let argv: Vec<str> = []
+    if a.at(0) is .Table { list, .. } {
+        for i in 0..list.len() {
+            let .Some(s) = list[i].as_text() else { fail wrong("${a.name}: command[${i + 1}]", "string", list[i]) }
+            argv.push(s)
+        }
+        if argv.is_empty() { fail flick.sys.Error { msg: "empty command" } }
+    } else if a.at(0) is .Str { .. } {
+        argv.push("/bin/sh")
+        argv.push("-c")
+        argv.push(a.text(0)?)
+    } else {
+        fail flick.sys.Error { msg: "command must be a string or a table" }
+    }
+    let o = a.table(1)?
+    let input = match o.get("input") {
+        .Nil => Option<Vec<u8>>.None
+        .Str { v } => Option.Some(v.clone())
+        v => {
+            let .Some(s) = v.as_text() else { fail wrong("${a.name}: input", "string", v) }
+            Option.Some(std.bytes.of_str(s))
+        }
+    }
+    let cwd = opt_text(o, a.name, "cwd")?
+    flick.sys.Cmd {
+        argv, input
+        cwd: if cwd is .Some(d) { .Some(dirs.expand(d)) } else { .None }
+        env: pairs_of(o.get("env"), "${a.name}: env")?
+    }
+}

@@ -1,0 +1,285 @@
+namespace flick.lua
+
+
+priv fn setup_dirs(root: str) -> flick.sys.Dirs {
+    flick.sys.Dirs { home: root.clone(), config: "$root/init.lua", cache: "$root/cache", state: "$root/state", exe: "/bin/flick", tmp: root.clone() }
+}
+
+priv bundle Live = { Shim, std.sys.Host, std.sys.Threads.Live }
+
+priv fn write_config(root: str, script: str) needs { std.sys.Fs } fails { flick.sys.Error } {
+    flick.sys.write_file("$root/init.lua", script)?
+}
+
+priv fn loaded(mut rt: Runtime) -> flick.core.Config
+    needs { Shim, std.sys.Fs, std.sys.Process, std.sys.Threads, std.sys.Clock, std.sys.Stdio, std.sys.Random }
+    fails { flick.sys.Error }
+{
+    let .Load { result } = rt.handle(.Load) else { fail flick.sys.Error { msg: "not a load" } }
+    match move result { .Ok(c) => c, .Err(e) => fail flick.sys.Error { msg: e } }
+}
+
+priv fn load_error(root: str, mut rt: Runtime, script: str) -> str
+    needs { Shim, std.sys.Fs, std.sys.Process, std.sys.Threads, std.sys.Clock, std.sys.Stdio, std.sys.Random }
+    fails { flick.sys.Error }
+{
+    write_config(root, script)?
+    if (try loaded(mut rt)) is .Err(e) { e.msg.clone() } else { "" }
+}
+
+/// What the Lua expression gives, through a picker named "t" whose header is `eval`.
+priv fn header_of(mut rt: Runtime, arg: str) -> str
+    needs { Shim, std.sys.Fs, std.sys.Process, std.sys.Threads, std.sys.Clock, std.sys.Stdio, std.sys.Random }
+{
+    let .Header { result, .. } = rt.handle(.Header { picker: "t", arg: .Some(arg.clone()), session: 1 }) else { return "?" }
+    match result { .Ok(.Some(h)) => h.title.clone(), .Ok(.None) => "nil", .Err(e) => "error: $e" }
+}
+
+priv const EVAL: str = r#"
+flick.picker("t", { header = function(ctx) return tostring(assert(load("return " .. ctx.arg))()) end })
+"#
+
+test "pane visibility merges through globals, pickers and overrides" {
+    provide { Live } {
+        let dir = std.r#test.TempDir.with_prefix("flick-lua")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let rt = Runtime.new(setup_dirs(root))
+        defer Runtime.close(move rt)
+        for global in ["false", "{ visible = false, height = 0.61 }"] {
+            write_config(root, "flick.setup { preview = $global, ${r#"pickers = {
+                overridden = { input = { mode = "compose" } },
+                enabled = { preview = { visible = true } },
+                hidden = { preview = false },
+            } }
+            flick.picker("filter", { items = { "one" } })
+            flick.picker("listless", {})
+            flick.picker("compose", { input = { mode = "compose" } })
+            flick.picker("overridden", { items = { "one" } })
+            flick.picker("enabled", { input = { mode = "compose" } })
+            flick.picker("hidden", { preview_window = { visible = true } })
+            flick.picker("local", { preview_window = { visible = true } })"#}")?
+            let c = loaded(mut rt)?
+            for name in ["filter", "listless", "compose", "overridden", "hidden"] {
+                assert !c.pickers[c.find(name) ?? 99].preview.visible
+            }
+            assert c.pickers[c.find("enabled") ?? 99].preview.visible
+            assert c.pickers[c.find("local") ?? 99].preview.visible
+            assert c.pickers[c.find("overridden") ?? 99].compose()
+            if global.starts_with("{") { assert c.pickers[c.find("compose") ?? 99].preview.height == 0.61 }
+        }
+    }
+}
+
+test "settings: every kind, inherited tables, and the order of overrides" {
+    provide { Live } {
+        let dir = std.r#test.TempDir.with_prefix("flick-lua")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let rt = Runtime.new(setup_dirs(root))
+        defer Runtime.close(move rt)
+        write_config(root, r##"
+            local base = { accent = "#ff0000", radius = 3 }
+            flick.setup {
+                theme = setmetatable({ radius = 20, badge_background = "#00ff0080", cursor = "block" }, { __index = base }),
+                window = { max_rows = 7, position = { x = 0.1 }, offset = { y = 4 }, screen = "main" },
+                keys = { ["ctrl+n"] = "down", escape = "noop" },
+                wrap = false, count = false,
+                pickers = { web = { hotkey = "hyper+g", window = { height = 300 }, prompt = "over", theme = { font_size = "18" } } },
+            }
+            flick.bind("meh+x", "web")
+            flick.picker("web", {
+                prompt = "mine", hotkey = "alt+1", wrap = true, query = function() end, query_position = "top",
+                sources = { { name = "a", items = {}, refresh = 30 }, { prefix = "h:", items = {}, refresh = "never" } },
+                actions = { ["ctrl-o"] = { label = "Open", run = print }, enter = print, ["alt+Return"] = print },
+            })
+            flick.picker("plain", { items = {}, input = { mode = "compose", newline = "alt+return", max_lines = 0, placeholder = "Say" } })
+        "##)?
+        let c = loaded(mut rt)?
+        assert c.theme.radius == 20.0 && c.theme.accent == flick.core.Rgba { r: 255, g: 0, b: 0 }
+        assert c.theme.badge_background == .Some(flick.core.Rgba { r: 0, g: 255, b: 0, a: 128 }) && c.theme.cursor == .Block
+        assert flick.core.find_key(c.keys, "ctrl-n") == .Some(.Down) && flick.core.find_key(c.keys, "escape") == .Some(.Noop)
+        assert flick.core.find_key(c.keys, "up") == .Some(.Up)
+        assert c.hotkeys.len() == 2 && c.hotkeys[0].spec == "meh+x" && c.hotkeys[1].spec == "hyper+g"
+        let w = c.pickers[0]
+        assert w.prompt == "over" && w.wrap && !w.count && w.has_query_fn && w.query_rows_on_top
+        assert w.window.height == 300.0 && w.window.max_rows is .None && w.window.x == 0.1 && w.window.offset_y == 4.0
+        assert w.theme.font_size == 18.0 && w.theme.radius == 20.0
+        assert w.sources[0].refresh == .Every { secs: 30.0 } && w.sources[1].refresh == .Never
+        assert w.sources[1].name == "source2" && w.sources[1].prefix == .Some("h:")
+        assert w.actions[0].key == "enter" && w.actions[1].key == "alt-enter" && w.actions[2].label == .Some("Open")
+        let p = c.pickers[1]
+        assert p.prompt == "plain ❯" && p.placeholder == "Say" && p.input.newline == "alt-enter" && p.input.max_lines == 1
+        assert p.window.max_rows == .Some(7) && !p.wrap && p.sources[0].name == "items"
+    }
+}
+
+test "a bad config says what's wrong and keeps the old one working" {
+    provide { Live } {
+        let dir = std.r#test.TempDir.with_prefix("flick-lua")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let rt = Runtime.new(setup_dirs(root))
+        defer Runtime.close(move rt)
+        assert header_of(mut rt, "1") == "error: the config hasn't loaded"
+        assert (try loaded(mut rt)) is .Err(_)
+        write_config(root, EVAL)?
+        let _ = loaded(mut rt)?
+
+        assert load_error(root, mut rt, "x = = 1")?.contains("init.lua:1: unexpected symbol")
+        assert load_error(root, mut rt, "error('boom')")?.contains("init.lua:1: boom")
+        assert load_error(root, mut rt, "error({})")?.contains("error object is a table value")
+        assert load_error(root, mut rt, "local t = nil; t.x = 1")?.contains("attempt to index a nil value")
+        assert load_error(root, mut rt, "flick.setup { theme = 'dark' }")?.starts_with("theme must be a table, got string")
+        assert load_error(root, mut rt, "flick.setup { theme = { accent = 'red' } }")? == "theme.accent: bad color \"red\""
+        assert load_error(root, mut rt, "flick.setup { theme = { font_size = {} } }")? == "theme.font_size must be a number, got table"
+        assert load_error(root, mut rt, "flick.setup { keys = { a = 'jump' } }")? == "keys: unknown command \"jump\" for \"a\""
+        assert load_error(root, mut rt, "flick.picker('p', { window = { position = 'up' } })")? == "picker \"p\": window.position: unknown \"up\""
+        assert load_error(root, mut rt, "flick.picker('p', { query = 5 })")?.contains("query must be a function, got number")
+        assert load_error(root, mut rt, "local t = {}; t.t = t; flick.setup { theme = t }")? == ""
+        write_config(root, EVAL)?
+        let _ = loaded(mut rt)?
+        let _ = load_error(root, mut rt, "error('boom')")?
+        assert header_of(mut rt, "1 + 1") == "2"
+    }
+}
+
+test "items: strings, fields, icons, matches, bad UTF-8 and stale references" {
+    provide { Live } {
+        let dir = std.r#test.TempDir.with_prefix("flick-lua")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let rt = Runtime.new(setup_dirs(root))
+        defer Runtime.close(move rt)
+        write_config(root, r##"
+            local n = 0
+            flick.picker("p", {
+                items = function(ctx)
+                    n = n + 1
+                    return {
+                        "plain " .. n, false,
+                        { title = "T", subtitle = 5, badge = "b", icon = "~/x.png", match = "T more" },
+                        { text = "by text", icon = "★", match = "other" }, { title = "bad \xff" },
+                    }
+                end,
+                actions = { ["ctrl+o"] = function(item, ctx) ctx:set_query(item.title); ctx:open("q", ctx.query) end },
+                preview = function(item) return { text = item.title, meta = { { "n", 1 } }, image = "/nope" } end,
+                query = function(q) if q == "!" then return { items = { "bang" }, exclusive = true } end return { { title = q } } end,
+            })
+            flick.picker("bad", { items = function() return 5 end, query = function() return { { title = {} } } end })
+        "##)?
+        let _ = loaded(mut rt)?
+        let a = items(mut rt, "p", 0)?
+        assert a.len() == 4 && a[0].title == "plain 1" && a[1].ref.index == 2
+        assert a[1].subtitle == .Some("5") && a[1].icon == .Some(.Image { path: "${root}/x.png" }) && a[1].title_bytes == 1
+        assert a[2].title == "by text" && a[2].title_bytes == 0 && a[2].haystack == "other" && a[2].icon == .Some(.Text { text: "★" })
+        assert a[3].title.starts_with("bad ")
+
+        // The generation before the current one still answers; older ones don't.
+        let _ = items(mut rt, "p", 0)?
+        let o = act(mut rt, "p", "ctrl-o", .Some(a[0].ref), "typed", .None)?
+        assert o.set_query == .Some("plain 1") && o.keep_open && o.open == .Some(flick.core.OpenRequest { picker: "q", query: .Some("typed") })
+        let .Some(shown) = preview(mut rt, "p", .Some(a[0].ref), .None)? else { assert false; return }
+        assert shown.text == .Some("plain 1") && shown.image is .None && shown.meta[0].value == "1"
+        let _ = items(mut rt, "p", 0)?
+        if (try act(mut rt, "p", "ctrl-o", .Some(a[0].ref), "", .None)) is .Err(e) { assert e.msg.contains("changed underneath") } else { assert false }
+
+        assert !act(mut rt, "p", "ctrl-z", .None, "", .None)?.keep_open
+        let bang = rows(mut rt, "p", "!")?
+        assert bang.exclusive && bang.items[0].title == "bang"
+        assert !rows(mut rt, "p", "x")?.exclusive
+        if (try items(mut rt, "bad", 0)) is .Err(e) { assert e.msg.starts_with("items() must return a table, got number") } else { assert false }
+        if (try rows(mut rt, "bad", "")) is .Err(e) { assert e.msg.contains("item 1: title must be a string, got table") } else { assert false }
+        if (try items(mut rt, "gone", 0)) is .Err(e) { assert e.msg.contains("no picker named \"gone\"") } else { assert false }
+    }
+}
+
+test "compose: the action gets the whole text and the argument" {
+    provide { Live } {
+        let dir = std.r#test.TempDir.with_prefix("flick-lua")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let rt = Runtime.new(setup_dirs(root))
+        defer Runtime.close(move rt)
+        write_config(root, "$EVAL${r#"
+            calls = 0
+            flick.picker("compose", { input = { mode = "compose" }, actions = { enter = function(item, ctx)
+                assert(item == nil)
+                calls = calls + 1
+                received, argument = ctx.input, ctx.arg
+                ctx:refresh()
+            end } })"#}")?
+        let _ = loaded(mut rt)?
+        let brick = "first\n\nsecond\t界\n"
+        let o = act(mut rt, "compose", "enter", .None, brick, .Some("session-id"))?
+        assert o.keep_open && o.refresh && o.open is .None
+        assert header_of(mut rt, "calls") == "1" && header_of(mut rt, "received") == brick && header_of(mut rt, "argument") == "session-id"
+    }
+}
+
+test "json keeps integers, empty arrays and nesting, and sorts keys" {
+    provide { Live } {
+        let dir = std.r#test.TempDir.with_prefix("flick-lua")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let rt = Runtime.new(setup_dirs(root))
+        defer Runtime.close(move rt)
+        write_config(root, "$EVAL${r#"
+            function round(s) return flick.json.encode(flick.json.decode(s)) end"#}")?
+        let _ = loaded(mut rt)?
+        assert header_of(mut rt, r#"round('{"b": [1, 2.5, -3, true, "é\\n"], "a": {}, "c": [], "d": null, "e": 1.0}')"#) == r#"{"a":{},"b":[1,2.5,-3,true,"é\n"],"c":[],"e":1.0}"#
+        assert header_of(mut rt, r#"flick.json.decode('[10, 9007199254740993]')[2]"#) == "9007199254740993"
+        assert header_of(mut rt, r#"flick.json.encode({ x = { 1 } }, true)"#) == "{\n  \"x\": [\n    1\n  ]\n}"
+        assert header_of(mut rt, r#"flick.json.decode('{"a": }')"#).contains("json: ")
+        assert header_of(mut rt, r#"flick.json.decode('[1] x')"#).contains("json: ")
+        assert header_of(mut rt, r#"flick.json.decode(('['):rep(100000))"#).contains("json: ")
+        assert header_of(mut rt, r#"(function() local t = {}; t.t = t; return flick.json.encode(t) end)()"#).contains("contains itself")
+        assert header_of(mut rt, r#"flick.json.encode({ print })"#).contains("can't write a function")
+        assert header_of(mut rt, r#"tostring(flick.json.read("/no/such/file"))"#) == "nil"
+    }
+}
+
+test "flick.* functions" {
+    provide { Live } {
+        let dir = std.r#test.TempDir.with_prefix("flick-lua")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let rt = Runtime.new(setup_dirs(root))
+        defer Runtime.close(move rt)
+        write_config(root, "$EVAL${r#"
+            function run(...) local o, c, e = flick.run(...); return o .. "|" .. c .. "|" .. e end"#}")?
+        let _ = loaded(mut rt)?
+        assert header_of(mut rt, r#"run("printf hi; printf no >&2; exit 3")"#) == "hi|3|no"
+        assert header_of(mut rt, r#"run({ "sh", "-c", "cat; printf \"$X\"; pwd" }, { input = "in ", env = { X = "v " }, cwd = "/" })"#) == "in v /\n|0|"
+        assert header_of(mut rt, r#"run({})"#).contains("empty command")
+        assert header_of(mut rt, r#"run({ "/no/such/program" })"#).contains("not found")
+        assert header_of(mut rt, r#"flick.write_file("~/a/b.txt", "x\0y") or #flick.read_file("~/a/b.txt")"#) == "3"
+        assert header_of(mut rt, r#"table.concat(flick.list_dir("~/a"), ",") .. tostring(flick.exists("~/a/b.txt")) .. tostring(flick.mtime("~/a/b.txt") > 1e9)"#) == "b.txttruetrue"
+        assert header_of(mut rt, r#"flick.url_encode("a b/é") .. flick.md5("") .. flick.sha1("")"#) == "a%20b%2F%C3%A9d41d8cd98f00b204e9800998ecf8427eda39a3ee5e6b4b0d3255bfef95601890afd80709"
+        assert header_of(mut rt, r#"flick.bracketed_paste("a\n\0\xff") == "\27[200~a\n\0\xff\27[201~""#) == "true"
+        assert header_of(mut rt, r#"flick.expand("~/x") == flick.home .. "/x""#) == "true"
+        assert header_of(mut rt, r#"select(2, pcall(flick.read_file, {}))"#).contains("read_file: argument 1 must be a string, got table")
+        assert header_of(mut rt, r#"select(2, flick.http.get("http://127.0.0.1:9/", { timeout = 0.3 }))"#) == "0"
+        // Host calls work where Lua can't yield.
+        assert header_of(mut rt, r#"(("a b"):gsub("%s", flick.url_encode))"#) == "a%20b"
+    }
+}
+
+test "the config that ships with flick loads" {
+    provide { Live } {
+        let dir = std.r#test.TempDir.with_prefix("flick-lua")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        for f in ["init.lua", "theme.lua", "lua/web.lua", "lua/clip.lua", "lua/agent.lua"] {
+            let here = if flick.sys.exists("config/init.lua") { "config" } else { "../config" }
+            let .Some(b) = flick.sys.read_file("$here/$f") else { assert false; return }
+            flick.sys.write_file("${root}/$f", b)?
+        }
+        let rt = Runtime.new(setup_dirs(root))
+        defer Runtime.close(move rt)
+        let c = loaded(mut rt)?
+        assert c.find("web") is .Some(_)
+        flick.sys.write_file("${root}/init.lua", r#"for _, m in ipairs { "web", "clip", "agent" } do require(m).setup() end"#)?
+        assert loaded(mut rt)?.pickers.len() == 3
+    }
+}

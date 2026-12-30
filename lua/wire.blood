@@ -1,0 +1,186 @@
+/// Values as they cross between Blood and Lua. The format is described in shim.c.
+namespace flick.lua
+
+priv const NIL: u8 = 0
+priv const FALSE: u8 = 1
+priv const TRUE: u8 = 2
+priv const INT: u8 = 3
+priv const NUM: u8 = 4
+priv const STR: u8 = 5
+priv const OTHER: u8 = 6
+priv const TABLE: u8 = 7
+priv const END: u8 = 8
+priv const ROWS: u8 = 9
+priv const ITEMS: u8 = 10
+priv const NONE: u32 = std.u32.MAX
+
+/// A Lua value. A table keeps its list part and the rest apart.
+pub enum Value {
+    Nil
+    Bool { v: bool }
+    Int { v: i64 }
+    Num { v: f64 }
+    Str { v: Vec<u8> }
+    Table { array: bool, list: Vec<flick.lua.Value>, rest: Vec<flick.lua.Pair> }
+    /// A function, userdata or thread, which can't leave Lua.
+    Other { kind: str }
+}
+
+pub struct Pair { pub key: flick.lua.Value, pub value: flick.lua.Value }
+
+priv fn kind_of(v: flick.lua.Value) -> str {
+    match v {
+        .Nil => "nil"
+        .Bool { .. } => "boolean"
+        .Int { .. } | .Num { .. } => "number"
+        .Str { .. } => "string"
+        .Table { .. } => "table"
+        .Other { kind } => kind.clone()
+    }
+}
+
+// ---- writing ----
+
+priv fn put_nil(mut b: std.bytes.Bytes) { b.push_byte(NIL) }
+priv fn put_bool(mut b: std.bytes.Bytes, v: bool) { b.push_byte(if v { TRUE } else { FALSE }) }
+priv fn put_int(mut b: std.bytes.Bytes, v: i64) { b.push_byte(INT); b.push_u64_le(v.to_u64()) }
+priv fn put_num(mut b: std.bytes.Bytes, v: f64) { b.push_byte(NUM); b.push_u64_le(v.to_bits()) }
+
+priv fn put_body(mut b: std.bytes.Bytes, s: [u8]) { b.push_u32_le(s.len.to_u32()); b.push_bytes(s) }
+priv fn put_bytes(mut b: std.bytes.Bytes, s: [u8]) { b.push_byte(STR); put_body(mut b, s) }
+priv fn put_str(mut b: std.bytes.Bytes, s: str) { b.push_byte(STR); b.push_u32_le(s.len().to_u32()); b.push_str(s) }
+
+priv fn put_opt(mut b: std.bytes.Bytes, s: Option<str>) {
+    if s is .Some(t) { put_str(mut b, t) } else { put_nil(mut b) }
+}
+
+/// Then `list` values, key value pairs, and END.
+priv fn put_table(mut b: std.bytes.Bytes, array: bool, list: u64) {
+    b.push_byte(TABLE)
+    b.push_byte(if array { 1 } else { 0 })
+    b.push_u32_le(list.to_u32())
+}
+
+priv fn put_end(mut b: std.bytes.Bytes) { b.push_byte(END) }
+
+priv fn put_ref(mut b: std.bytes.Bytes, r: Option<flick.core.ItemRef>) {
+    let .Some(i) = r else { put_nil(mut b); return }
+    put_table(mut b, false, 0)
+    put_str(mut b, "source"); put_int(mut b, i.source.to_i64())
+    put_str(mut b, "version"); put_int(mut b, i.version.to_i64())
+    put_str(mut b, "index"); put_int(mut b, i.index.to_i64())
+    put_end(mut b)
+}
+
+priv fn put_rows(mut b: std.bytes.Bytes, r: flick.sys.Rows) {
+    b.push_byte(ROWS)
+    b.push_u32_le(r.names.len().to_u32())
+    for n in r.names { put_body(mut b, n) }
+    b.push_u32_le(r.rows.len().to_u32())
+    for row in r.rows {
+        for c in row {
+            match c {
+                .Null => put_nil(mut b)
+                .Int { v } => put_int(mut b, v)
+                .Real { v } => put_num(mut b, v)
+                .Text { v } | .Blob { v } => put_bytes(mut b, v)
+            }
+        }
+    }
+}
+
+// ---- reading ----
+
+/// Reads what shim.c wrote. Both ends are ours, so a bad length is a bug and traps.
+priv struct Reader { at: u64 = 0 }
+
+priv fn read_u8(b: [u8], mut r: Reader) -> u8 { let v = b[r.at]; r.at += 1; v }
+
+priv fn read_u32(b: [u8], mut r: Reader) -> u32 {
+    let v = std.bytes.load_u32_le(b, r.at)
+    r.at += 4
+    v
+}
+
+priv fn read_u64(b: [u8], mut r: Reader) -> u64 {
+    let v = std.bytes.load_u64_le(b, r.at)
+    r.at += 8
+    v
+}
+
+/// None for NONE.
+priv fn read_span(b: [u8], mut r: Reader) -> Option<[u8]> from { b } {
+    let n = read_u32(b, mut r)
+    if n == NONE { return .None }
+    let from = r.at
+    r.at += n.to_u64()
+    .Some(b[from..r.at])
+}
+
+/// Text from a config may be any bytes; bad UTF-8 shows as �.
+priv fn text(b: [u8]) -> str { std.text.from_utf8_lossy(b) }
+
+priv fn read_value(b: [u8], mut r: Reader) -> flick.lua.Value {
+    match read_u8(b, mut r) {
+        NIL => .Nil
+        FALSE => .Bool { v: false }
+        TRUE => .Bool { v: true }
+        INT => .Int { v: read_u64(b, mut r).to_i64() }
+        NUM => .Num { v: std.f64.from_bits(read_u64(b, mut r)) }
+        STR => .Str { v: (read_span(b, mut r) ?? b[0..0]).to_vec() }
+        OTHER => .Other { kind: match read_u8(b, mut r) { 6 => "function", 8 => "thread", _ => "userdata" } }
+        _ => {
+            let array = read_u8(b, mut r) == 1
+            let n = read_u32(b, mut r)
+            let list: Vec<flick.lua.Value> = []
+            for _ in 0..n { list.push(read_value(b, mut r)) }
+            let rest: Vec<flick.lua.Pair> = []
+            while b[r.at] != END {
+                let key = read_value(b, mut r)
+                rest.push(flick.lua.Pair { key, value: read_value(b, mut r) })
+            }
+            r.at += 1
+            .Table { array, list, rest }
+        }
+    }
+}
+
+priv fn read_all(b: [u8]) -> Vec<flick.lua.Value> {
+    let r = Reader {}
+    let out: Vec<flick.lua.Value> = []
+    while r.at < b.len { out.push(read_value(b, mut r)) }
+    out
+}
+
+/// The items `pack` wrote.
+priv fn read_items(b: [u8], mut r: Reader, source: u32, version: u32, home: str) -> Vec<flick.core.Item> {
+    if read_u8(b, mut r) != ITEMS { return [] }
+    let n = read_u32(b, mut r).to_u64()
+    let out: Vec<flick.core.Item> = Vec.with_capacity(n)
+    for _ in 0..n {
+        let index = read_u32(b, mut r)
+        let title = text(read_span(b, mut r) ?? b[0..0])
+        let subtitle = read_text(b, mut r)
+        let badge = read_text(b, mut r)
+        let icon = read_text(b, mut r)
+        let matched = read_text(b, mut r)
+        let title_bytes = if matched is .Some(m) { if m.starts_with(title) { title.len() } else { 0 } } else { title.len() }
+        out.push(flick.core.Item {
+            ref: flick.core.ItemRef { source, version, index }
+            haystack: if matched is .Some(m) { m.clone() } else { title.clone() }
+            title, subtitle, badge, title_bytes
+            icon: if icon is .Some(s) { .Some(icon_of(s, home)) } else { .None }
+        })
+    }
+    out
+}
+
+priv fn read_text(b: [u8], mut r: Reader) -> Option<str> {
+    if read_span(b, mut r) is .Some(s) { .Some(text(s)) } else { .None }
+}
+
+priv fn icon_of(s: str, home: str) -> flick.core.Icon {
+    if s.starts_with("/") { return .Image { path: s.clone() } }
+    if s.starts_with("~/") { return .Image { path: "$home/${s[2..s.len()]}" } }
+    .Text { text: s.clone() }
+}

@@ -1,0 +1,269 @@
+/// From the tables passed to `flick.setup{}` and `flick.picker()` to `flick.core.Config`. Each
+/// `read_*` changes only what its table sets, so globals, a picker's own settings and the
+/// `pickers = {...}` overrides are applied one after the other.
+namespace flick.lua
+
+priv fn read_config(v: Value) -> flick.core.Config fails { flick.sys.Error } {
+    let setup = v.get("setup")
+    let base = flick.core.PickerSpec { name: "", prompt: "" }
+    read_shared(mut base, setup)?
+    read_preview(mut base.preview, setup.get("preview"))?
+    read_input(mut base, setup.get("input"))?
+    let out = flick.core.Config { theme: base.theme.clone(), keys: flick.core.default_keys() }
+    read_keys(mut out.keys, setup.get("keys"))?
+
+    for b in list_of(v.get("binds")) {
+        let pair = list_of(b)
+        if pair.len() < 2 { fail flick.sys.Error { msg: "flick.bind takes a hotkey and a picker" } }
+        let (.Some(spec), .Some(picker)) = (pair[0].as_text(), pair[1].as_text()) else { fail flick.sys.Error { msg: "flick.bind takes a hotkey and a picker" } }
+        out.hotkeys.push(flick.core.Hotkey { spec, picker })
+    }
+
+    let overrides = setup.get("pickers")
+    let _ = check_table(overrides, "pickers")?
+    for p in list_of(v.get("pickers")) {
+        let name = p.get("name").as_text() ?? ""
+        let spec = base.clone()
+        spec.name = name.clone()
+        spec.prompt = "$name ❯"
+        let t = p.get("spec")
+        let hotkey = opt_text(t, "picker $name", "hotkey")?
+        try { read_picker(mut spec, t)? } catch { flick.sys.Error { msg } => fail flick.sys.Error { msg: "picker \"$name\": $msg" } }
+        let o = overrides.get(name)
+        if check_table(o, "pickers.$name")? {
+            try { read_overrides(mut spec, o)? } catch { flick.sys.Error { msg } => fail flick.sys.Error { msg: "pickers.$name: $msg" } }
+            if opt_text(o, "pickers.$name", "hotkey")? is .Some(h) { hotkey = .Some(h) }
+        }
+        if hotkey is .Some(h) { out.hotkeys.push(flick.core.Hotkey { spec: h.clone(), picker: name.clone() }) }
+        out.pickers.push(move spec)
+    }
+    out
+}
+
+/// What can be set globally, by a picker and in an override alike.
+priv fn read_shared(mut p: flick.core.PickerSpec, t: Value) fails { flick.sys.Error } {
+    read_theme(mut p.theme, t.get("theme"))?
+    read_window(mut p.window, t.get("window"))?
+    set_bool(mut p.footer, t, "footer")
+    set_bool(mut p.wrap, t, "wrap")
+    set_bool(mut p.icons, t, "icons")
+    set_bool(mut p.badges, t, "badges")
+    set_bool(mut p.count, t, "count")
+    set_bool(mut p.mouse, t, "mouse")
+    set_bool(mut p.click_outside, t, "click_outside")
+}
+
+priv fn read_labels(mut p: flick.core.PickerSpec, t: Value) fails { flick.sys.Error } {
+    set_text(mut p.prompt, t, "picker", "prompt")?
+    set_text(mut p.placeholder, t, "picker", "placeholder")?
+}
+
+priv fn read_picker(mut p: flick.core.PickerSpec, t: Value) fails { flick.sys.Error } {
+    read_shared(mut p, t)?
+    read_preview(mut p.preview, t.get("preview_window"))?
+    read_labels(mut p, t)?
+    read_input(mut p, t.get("input"))?
+    read_keys(mut p.keys, t.get("keys"))?
+    p.has_query_fn = t.get("has_query").truthy()
+    p.has_preview = t.get("has_preview").truthy()
+    p.has_header = t.get("has_header").truthy()
+    p.query_rows_on_top = (opt_text(t, "picker", "query_position")? ?? "") == "top"
+
+    for s in list_of(t.get("sources")) {
+        p.sources.push(flick.core.SourceSpec {
+            name: opt_text(s, "source", "name")? ?? ""
+            prefix: opt_text(s, "source", "prefix")?
+            refresh: read_refresh(s.get("refresh"))?
+        })
+    }
+    for a in list_of(t.get("actions")) {
+        p.actions.push(flick.core.ActionSpec {
+            key: flick.core.normalize_key(opt_text(a, "actions", "key")? ?? "")
+            label: opt_text(a, "actions", "label")?
+        })
+    }
+    p.actions.sort_by { a, b =>
+        if (a.key == "enter") != (b.key == "enter") { if a.key == "enter" { .Less } else { .Greater } } else { std.text.cmp(a.key, b.key) }
+    }
+}
+
+priv fn read_overrides(mut p: flick.core.PickerSpec, t: Value) fails { flick.sys.Error } {
+    read_shared(mut p, t)?
+    read_preview(mut p.preview, t.get("preview"))?
+    read_input(mut p, t.get("input"))?
+    read_labels(mut p, t)?
+    read_keys(mut p.keys, t.get("keys"))?
+}
+
+priv fn read_keys(mut keys: Vec<flick.core.KeyBind>, t: Value) fails { flick.sys.Error } {
+    for (k, v) in pairs_of(t, "keys")? {
+        let .Some(cmd) = flick.core.parse_builtin(v) else { fail flick.sys.Error { msg: "keys: unknown command \"$v\" for \"$k\"" } }
+        let key = flick.core.normalize_key(k)
+        keys.retain { b => b.key != key }
+        keys.push(flick.core.KeyBind { key, cmd })
+    }
+}
+
+priv fn read_refresh(v: Value) -> flick.core.Refresh fails { flick.sys.Error } {
+    match v {
+        .Nil | .Bool { v: true } => .OnOpen
+        .Bool { v: false } => .Never
+        .Int { .. } | .Num { .. } => .Every { secs: v.as_num() ?? 0.0 }
+        .Str { .. } => match v.as_text() ?? "" {
+            "open" | "always" => .OnOpen
+            "never" | "once" => .Never
+            o => fail flick.sys.Error { msg: "refresh: expected \"open\", \"never\" or seconds, got \"$o\"" }
+        }
+        _ => fail flick.sys.Error { msg: "refresh: expected \"open\", \"never\" or seconds, got a ${kind_of(v)}" }
+    }
+}
+
+priv fn read_input(mut p: flick.core.PickerSpec, t: Value) fails { flick.sys.Error } {
+    if !check_table(t, "input")? { return }
+    if opt_text(t, "input", "mode")? is .Some(m) {
+        p.input.mode = match m { "filter" => .Filter, "compose" => .Compose, _ => fail choice("input.mode", "filter/compose", m) }
+    }
+    if opt_text(t, "input", "position")? is .Some(m) {
+        p.input.position = match m { "top" => .Top, "bottom" => .Bottom, _ => fail choice("input.position", "top/bottom", m) }
+    }
+    if opt_text(t, "input", "newline")? is .Some(k) { p.input.newline = flick.core.normalize_key(k) }
+    if opt_count(t, "input", "max_lines")? is .Some(n) { p.input.max_lines = n }
+    set_text(mut p.placeholder, t, "input", "placeholder")?
+}
+
+priv fn read_window(mut w: flick.core.WindowCfg, t: Value) fails { flick.sys.Error } {
+    if !check_table(t, "window")? { return }
+    set_num(mut w.width, t, "window", "width")?
+    // A height set here beats a max_rows inherited from further out.
+    if opt_num(t, "window", "height")? is .Some(h) { w.height = h; w.max_rows = .None }
+    if opt_count(t, "window", "max_rows")? is .Some(n) { w.max_rows = .Some(n) }
+    let at = t.get("position")
+    if at is .Table { .. } {
+        set_num(mut w.x, at, "window.position", "x")?
+        set_num(mut w.y, at, "window.position", "y")?
+    } else if opt_text(t, "window", "position")? is .Some(name) {
+        let (x, y): (f32, f32) = match name {
+            "center" | "centre" => (0.5, 0.5)
+            "top" => (0.5, 0.2)
+            "bottom" => (0.5, 0.85)
+            "top-left" => (0.0, 0.0)
+            "top-right" => (1.0, 0.0)
+            "bottom-left" => (0.0, 1.0)
+            "bottom-right" => (1.0, 1.0)
+            "left" => (0.0, 0.5)
+            "right" => (1.0, 0.5)
+            _ => fail flick.sys.Error { msg: "window.position: unknown \"$name\"" }
+        }
+        w.x = x
+        w.y = y
+    }
+    let off = t.get("offset")
+    if check_table(off, "window.offset")? {
+        w.offset_x = opt_num(off, "window.offset", "x")? ?? 0.0
+        w.offset_y = opt_num(off, "window.offset", "y")? ?? 0.0
+    }
+    set_num(mut w.offset_x, t, "window", "offset_x")?
+    set_num(mut w.offset_y, t, "window", "offset_y")?
+    if opt_text(t, "window", "screen")? is .Some(s) {
+        w.screen = match s { "mouse" => .Mouse, "main" | "primary" => .Main, _ => fail choice("window.screen", "mouse/main", s) }
+    }
+}
+
+priv fn read_preview(mut p: flick.core.PreviewCfg, v: Value) fails { flick.sys.Error } {
+    if v is .Bool { v: b } { p.visible = b; return }
+    if !check_table(v, "preview")? { return }
+    if opt_text(v, "preview", "position")? is .Some(s) {
+        p.position = match s { "side" | "right" => .Side, "above" | "top" => .Above, _ => fail choice("preview.position", "side/above", s) }
+    }
+    if opt_num(v, "preview", "width")? is .Some(w) { p.width = std.num.clamp(w, 0.1, 0.9) }
+    if opt_num(v, "preview", "height")? is .Some(h) { p.height = std.num.clamp(h, 0.1, 0.95) }
+    if opt_bool(v, "scroll") is .Some(b) { p.scroll = .Some(b) }
+    set_bool(mut p.visible, v, "visible")
+}
+
+priv fn read_theme(mut c: flick.core.Theme, t: Value) fails { flick.sys.Error } {
+    if !check_table(t, "theme")? { return }
+    set_color(mut c.background, t, "background")?
+    set_color(mut c.foreground, t, "foreground")?
+    set_color(mut c.muted, t, "muted")?
+    set_color(mut c.accent, t, "accent")?
+    set_color(mut c.selection, t, "selection")?
+    set_color(mut c.selection_foreground, t, "selection_foreground")?
+    set_color(mut c.border, t, "border")?
+    set_color(mut c.matched, t, "match")?
+    set_color(mut c.preview_background, t, "preview_background")?
+    set_color(mut c.error, t, "error")?
+    set_color(mut c.scrim, t, "scrim")?
+    also_color(mut c.cursor_color, t, "cursor_color")?
+    also_color(mut c.prompt, t, "prompt")?
+    also_color(mut c.placeholder, t, "placeholder")?
+    also_color(mut c.subtitle_foreground, t, "subtitle_foreground")?
+    also_color(mut c.badge_foreground, t, "badge_foreground")?
+    also_color(mut c.badge_background, t, "badge_background")?
+    also_color(mut c.badge_border, t, "badge_border")?
+    also_color(mut c.footer_foreground, t, "footer_foreground")?
+    also_color(mut c.divider, t, "divider")?
+
+    set_text(mut c.font, t, "theme", "font")?
+    set_text(mut c.mono_font, t, "theme", "mono_font")?
+    set_num(mut c.font_size, t, "theme", "font_size")?
+    set_num(mut c.input_font_size, t, "theme", "input_font_size")?
+    set_num(mut c.row_height, t, "theme", "row_height")?
+    set_num(mut c.radius, t, "theme", "radius")?
+    set_num(mut c.border_width, t, "theme", "border_width")?
+    set_num(mut c.padding, t, "theme", "padding")?
+    set_num(mut c.icon_size, t, "theme", "icon_size")?
+    set_num(mut c.cursor_width, t, "theme", "cursor_width")?
+    set_num(mut c.footer_height, t, "theme", "footer_height")?
+    set_num(mut c.gap, t, "theme", "gap")?
+    set_num(mut c.list_padding, t, "theme", "list_padding")?
+    set_num(mut c.row_margin, t, "theme", "row_margin")?
+    set_num(mut c.badge_radius, t, "theme", "badge_radius")?
+    set_num(mut c.preview_gap, t, "theme", "preview_gap")?
+    set_num(mut c.image_radius, t, "theme", "image_radius")?
+    set_num(mut c.image_ratio, t, "theme", "image_ratio")?
+    also_num(mut c.input_height, t, "input_height")?
+    also_num(mut c.subtitle_font_size, t, "subtitle_font_size")?
+    also_num(mut c.badge_font_size, t, "badge_font_size")?
+    also_num(mut c.footer_font_size, t, "footer_font_size")?
+    also_num(mut c.preview_font_size, t, "preview_font_size")?
+    also_num(mut c.row_radius, t, "row_radius")?
+
+    set_bool(mut c.blur, t, "blur")
+    if opt_text(t, "theme", "subtitle")? is .Some(s) {
+        c.subtitle = match s { "below" => .Below, "inline" => .Inline, "hidden" | "none" => .Hidden, _ => fail choice("theme.subtitle", "below/inline/hidden", s) }
+    }
+    if opt_text(t, "theme", "cursor")? is .Some(s) {
+        c.cursor = match s { "bar" | "line" | "beam" => .Bar, "block" => .Block, "underline" => .Underline, _ => fail choice("theme.cursor", "bar/block/underline", s) }
+    }
+}
+
+priv fn choice(what: str, want: str, got: str) -> flick.sys.Error { flick.sys.Error { msg: "$what: expected $want, got \"$got\"" } }
+
+priv fn set_bool(mut into: bool, t: Value, key: str) { if opt_bool(t, key) is .Some(b) { into = b } }
+
+priv fn set_text(mut into: str, t: Value, what: str, key: str) fails { flick.sys.Error } {
+    if opt_text(t, what, key)? is .Some(s) { into = s }
+}
+
+priv fn set_num(mut into: f32, t: Value, what: str, key: str) fails { flick.sys.Error } {
+    if opt_num(t, what, key)? is .Some(n) { into = n }
+}
+
+priv fn also_num(mut into: Option<f32>, t: Value, key: str) fails { flick.sys.Error } {
+    if opt_num(t, "theme", key)? is .Some(n) { into = .Some(n) }
+}
+
+priv fn read_color(t: Value, key: str) -> Option<flick.core.Rgba> fails { flick.sys.Error } {
+    let .Some(s) = opt_text(t, "theme", key)? else { return .None }
+    let .Some(c) = flick.core.parse_color(s) else { fail flick.sys.Error { msg: "theme.$key: bad color \"$s\"" } }
+    .Some(c)
+}
+
+priv fn set_color(mut into: flick.core.Rgba, t: Value, key: str) fails { flick.sys.Error } {
+    if read_color(t, key)? is .Some(c) { into = c }
+}
+
+priv fn also_color(mut into: Option<flick.core.Rgba>, t: Value, key: str) fails { flick.sys.Error } {
+    if read_color(t, key)? is .Some(c) { into = .Some(c) }
+}

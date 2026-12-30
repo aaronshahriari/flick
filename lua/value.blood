@@ -1,0 +1,71 @@
+/// Reading settings out of Lua values, forgiving the way Lua is: a number will do for text, and
+/// "12" for a number.
+namespace flick.lua
+
+pub fn Value.as_text(v: flick.lua.Value) -> Option<str> {
+    match v {
+        .Str { v: s } => .Some(text(s))
+        .Int { v: i } => .Some("$i")
+        .Num { v: f } => .Some("$f")
+        _ => .None
+    }
+}
+
+pub fn Value.as_num(v: flick.lua.Value) -> Option<f64> {
+    match v {
+        .Int { v: i } => .Some(i.to_f64())
+        .Num { v: f } => .Some(f)
+        .Str { v: s } => (try std.num.parse_f64(text(s).trim())).ok()
+        _ => .None
+    }
+}
+
+pub fn Value.is_nil(v: flick.lua.Value) -> bool { v is .Nil }
+
+/// Lua's own rule: only nil and false are false.
+pub fn Value.truthy(v: flick.lua.Value) -> bool { !(v is .Nil | .Bool { v: false }) }
+
+/// A copy of the value under a text key; `.Nil` when there's none, or this isn't a table.
+pub fn Value.get(v: flick.lua.Value, key: str) -> flick.lua.Value {
+    if v is .Table { rest, .. } {
+        for i in 0..rest.len() { if rest[i].key is .Str { v: k } && std.bytes.eq(k, key) { return rest[i].value.clone() } }
+    }
+    .Nil
+}
+
+priv fn wrong(what: str, want: str, v: flick.lua.Value) -> flick.sys.Error {
+    flick.sys.Error { msg: "$what must be a $want, got ${kind_of(v)}" }
+}
+
+/// Settings of one table, named in errors as `what.key`.
+priv fn opt_text(t: flick.lua.Value, what: str, key: str) -> Option<str> fails { flick.sys.Error } {
+    let v = t.get(key)
+    if v.is_nil() { return .None }
+    let .Some(s) = v.as_text() else { fail wrong("$what.$key", "string", v) }
+    .Some(s)
+}
+
+priv fn opt_num(t: flick.lua.Value, what: str, key: str) -> Option<f32> fails { flick.sys.Error } {
+    let v = t.get(key)
+    if v.is_nil() { return .None }
+    let .Some(n) = v.as_num() else { fail wrong("$what.$key", "number", v) }
+    if !std.f64.is_finite(n) { fail flick.sys.Error { msg: "$what.$key must be a finite number" } }
+    .Some(n.to_f32())
+}
+
+priv fn opt_bool(t: flick.lua.Value, key: str) -> Option<bool> {
+    let v = t.get(key)
+    if v.is_nil() { .None } else { .Some(v.truthy()) }
+}
+
+/// A whole number, at least 1.
+priv fn opt_count(t: flick.lua.Value, what: str, key: str) -> Option<u32> fails { flick.sys.Error } {
+    let .Some(n) = opt_num(t, what, key)? else { return .None }
+    .Some(std.num.clamp(n, 1.0, 1e6).to_u32())
+}
+
+/// A table, or nothing.
+priv fn check_table(v: flick.lua.Value, what: str) -> bool fails { flick.sys.Error } {
+    if v.is_nil() { return false }
+    if v is .Table { .. } { true } else { fail wrong(what, "table", v) }
+}

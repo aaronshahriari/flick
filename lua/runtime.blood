@@ -1,0 +1,293 @@
+/// The Lua half of the API: loaded into every new VM before the user's config.
+namespace flick.lua
+
+priv const RUNTIME: str = r##"-- Runs once in every new VM, before the user's init.lua. `host(name)` is a function written in
+-- Blood (host.blood); `pack(list)` hands a list of items over. Returns what Blood may call.
+local host, pack = ...
+
+flick = { json = {}, http = {}, clipboard = {} }
+local flick = flick
+for _, name in ipairs {
+  "log", "expand", "open", "spawn", "run", "osascript", "notify", "read_file", "write_file", "exists",
+  "mtime", "list_dir", "mkdir", "url_encode", "sha1", "md5", "sqlite",
+} do flick[name] = host(name) end
+flick.json.decode = host "json.decode"
+flick.json.read = host "json.read"
+flick.json.encode = host "json.encode"
+flick.http.get = host "http.get"
+flick.clipboard.get = host "clipboard.get"
+flick.clipboard.set = host "clipboard.set"
+
+--- Wrap text in bracketed-paste markers, so a terminal program reads its newlines as data and not
+--- as Enter. No trailing CR: add one to submit.
+function flick.bracketed_paste(text) return "\27[200~" .. text .. "\27[201~" end
+
+flick._setup = {}
+flick._pickers = {}
+flick._order = {}
+flick._binds = {}
+
+--- Global options: theme, window, preview, keys, footer. Can be called more
+--- than once; later calls override earlier keys (shallow merge).
+function flick.setup(opts)
+  for k, v in pairs(opts or {}) do
+    flick._setup[k] = v
+  end
+end
+
+--- Register (or replace) a picker.
+function flick.picker(name, spec)
+  assert(type(name) == "string", "flick.picker: name must be a string")
+  assert(type(spec) == "table", "flick.picker: spec must be a table")
+  if not flick._pickers[name] then
+    table.insert(flick._order, name)
+  end
+  flick._pickers[name] = spec
+  return spec
+end
+
+--- Bind a global hotkey to a picker, e.g. flick.bind("hyper+g", "web").
+--- "hyper" expands to cmd+ctrl+alt.
+function flick.bind(hotkey, picker)
+  table.insert(flick._binds, { hotkey, picker })
+end
+
+-- Context handed to actions and previews. Methods record what the action wants
+-- the UI to do once it returns.
+local Ctx = {}
+Ctx.__index = Ctx
+function Ctx:keep_open() self._keep_open = true end
+function Ctx:set_query(q) self._query = q; self._keep_open = true end
+function Ctx:refresh() self._refresh = true; self._keep_open = true end
+function Ctx:open(picker, query) self._open = picker; self._open_query = query end
+function flick._ctx(t) return setmetatable(t, Ctx) end
+
+--- Used when a picker has no `enter` action: do the obvious thing with the
+--- common fields.
+function flick._default_enter(item, ctx)
+  if item == nil then return end
+  if item.url then return flick.open(item.url) end
+  if item.path then return flick.open(item.path) end
+  if item.cmd then return flick.spawn(item.cmd) end
+end
+
+-- print() goes to the log file instead of a stdout nobody is reading.
+print = function(...)
+  local parts = {}
+  for i = 1, select("#", ...) do
+    parts[#parts + 1] = tostring((select(i, ...)))
+  end
+  flick.log(table.concat(parts, "\t"))
+end
+
+-- Small string helpers that Lua's stdlib lacks.
+function flick.trim(s) return (s:gsub("^%s+", ""):gsub("%s+$", "")) end
+function flick.starts_with(s, p) return s:sub(1, #p) == p end
+function flick.ends_with(s, p) return p == "" or s:sub(-#p) == p end
+function flick.split(s, sep)
+  local out, pattern = {}, "([^" .. (sep or "%s") .. "]+)"
+  for part in s:gmatch(pattern) do out[#out + 1] = part end
+  return out
+end
+
+--- Walk a table tree depth-first, calling fn on every table node. Array
+--- children are visited in order, so e.g. bookmark folders keep their order.
+function flick.walk(node, fn)
+  if type(node) ~= "table" then return end
+  fn(node)
+  for _, child in ipairs(node) do
+    if type(child) == "table" then flick.walk(child, fn) end
+  end
+  for k, child in pairs(node) do
+    if type(k) ~= "number" and type(child) == "table" then flick.walk(child, fn) end
+  end
+end
+
+-- ── What Blood calls ──────────────────────────────────────────────────────
+
+local normalize_key = host "normalize_key"
+local rt = {}
+
+local function fail(...) error(string.format(...), 0) end
+
+local function picker(name)
+  local p = flick._pickers[name]
+  if type(p) ~= "table" then fail("no picker named %q", name) end
+  return p
+end
+
+local function is(kind, v, what)
+  if v ~= nil and type(v) ~= kind then fail("%s must be a %s, got %s", what, kind, type(v)) end
+  return v
+end
+
+-- The lists items came from, so an ItemRef can be turned back into the user's table. The one
+-- before the current is kept too: an action in flight never hits the wrong row.
+local lists = {}
+
+local function store(name, source, version, list)
+  local by_source = lists[name] or {}
+  lists[name] = by_source
+  local old = by_source[source]
+  by_source[source] = { version = version, list = list, previous = old }
+  if old then old.previous = nil end
+end
+
+local function lookup(name, ref)
+  if not ref then return nil end
+  local slot = lists[name] and lists[name][ref.source]
+  if not slot then fail("item list is gone (config reloaded?)") end
+  if slot.version ~= ref.version then slot = slot.previous end
+  if not slot or slot.version ~= ref.version then
+    fail("item list changed underneath the selection; try again")
+  end
+  return slot.list[ref.index + 1]
+end
+
+-- `ctx.input` is the whole text in the box; `ctx.query` is the same, kept for filter pickers.
+-- `ctx.arg` is the argument of `flick open <picker> <arg>`.
+local function context(name, key, query, arg)
+  return flick._ctx { picker = name, query = query, input = query, key = key, arg = arg }
+end
+
+--- A plain copy of a settings table: values inherited through __index are filled in, and anything
+--- that isn't a setting (functions, very deep tables) is left out.
+local function plain(v, depth)
+  if type(v) ~= "table" then
+    if type(v) == "function" or type(v) == "userdata" or type(v) == "thread" then return nil end
+    return v
+  end
+  depth = depth or 0
+  if depth > 5 then return nil end
+  local out, t, hops = {}, v, 0
+  while type(t) == "table" and hops < 16 do
+    for k, x in pairs(t) do
+      if out[k] == nil then out[k] = plain(x, depth + 1) end
+    end
+    local mt = getmetatable(t)
+    t = type(mt) == "table" and rawget(mt, "__index") or nil
+    hops = hops + 1
+  end
+  return out
+end
+
+local SETTINGS = { "keys", "input", "window", "theme", "preview_window" }
+
+local function describe(name, p)
+  local d = {}
+  for k, v in pairs(p) do
+    if type(k) == "string" and type(v) ~= "table" and type(v) ~= "function" then d[k] = v end
+  end
+  for _, k in ipairs(SETTINGS) do d[k] = plain(p[k]) end
+  local what = ("picker %q: "):format(name)
+  if is("table", p.sources, what .. "sources") then
+    d.sources = {}
+    for i, s in ipairs(p.sources) do
+      is("table", s, what .. "source " .. i)
+      d.sources[i] = { name = s.name or "source" .. i, prefix = s.prefix, refresh = s.refresh }
+    end
+  elseif p.items ~= nil then
+    d.sources = { { name = "items", refresh = p.refresh } }
+  end
+  d.actions = {}
+  for k, a in pairs(is("table", p.actions, what .. "actions") or {}) do
+    d.actions[#d.actions + 1] = { key = k, label = type(a) == "table" and a.label or nil }
+  end
+  d.has_query = is("function", p.query, what .. "query") ~= nil
+  d.has_preview = is("function", p.preview, what .. "preview") ~= nil
+  d.has_header = p.header ~= nil
+  return { name = name, spec = d }
+end
+
+function rt.load(info, path, dir)
+  for k, v in pairs(info) do flick[k] = v end
+  -- require("web") and require("pickers.web") resolve inside the config folder.
+  package.path = table.concat({
+    dir .. "/?.lua", dir .. "/?/init.lua", dir .. "/lua/?.lua", dir .. "/lua/?/init.lua", package.path,
+  }, ";")
+  local f, err = io.open(path, "rb")
+  if not f then fail("can't read %s", err) end
+  f:close()
+  local chunk, bad = loadfile(path)
+  if not chunk then error(bad, 0) end
+  chunk()
+
+  local pickers = {}
+  for i, name in ipairs(flick._order) do pickers[i] = describe(name, picker(name)) end
+  return { setup = plain(flick._setup), pickers = pickers, binds = plain(flick._binds) }
+end
+
+function rt.source(name, source, version)
+  local p = picker(name)
+  local list = p.items
+  if p.sources then list = p.sources[source + 1].items end
+  if type(list) == "function" then
+    list = list { picker = name }
+    if list ~= nil and type(list) ~= "table" then
+      fail("items() must return a table, got %s", type(list))
+    end
+  elseif list ~= nil and type(list) ~= "table" then
+    fail("items must be a function or table, got %s", type(list))
+  end
+  list = list or {}
+  store(name, source, version, list)
+  pack(list)
+end
+
+function rt.query(name, query, source, version)
+  local f = is("function", picker(name).query, "query")
+  local r = f and f(query, { picker = name })
+  local list, exclusive = {}, false
+  if type(r) == "table" then
+    list = r
+    if r.items ~= nil then list, exclusive = is("table", r.items, "query().items"), r.exclusive end
+  end
+  store(name, source, version, list)
+  pack(list)
+  return exclusive and true or false
+end
+
+local function find_action(actions, key)
+  if not actions then return nil end
+  if actions[key] ~= nil then return actions[key] end
+  for k, a in pairs(actions) do
+    if type(k) == "string" and normalize_key(k) == key then return a end
+  end
+end
+
+function rt.action(name, key, ref, query, arg)
+  local run = find_action(is("table", picker(name).actions, "actions"), key)
+  if type(run) == "table" then run = is("function", run.run, "action.run") end
+  if type(run) ~= "function" then
+    if key ~= "enter" then return {} end
+    run = flick._default_enter
+  end
+  local ctx = context(name, key, query, arg)
+  run(lookup(name, ref), ctx)
+  return {
+    keep_open = ctx._keep_open, query = ctx._query, refresh = ctx._refresh,
+    open = ctx._open, open_query = ctx._open_query,
+  }
+end
+
+function rt.preview(name, ref, arg)
+  local f = is("function", picker(name).preview, "preview")
+  local r = f and f(lookup(name, ref), context(name, "preview", "", arg))
+  if type(r) == "string" then return { text = r } end
+  if type(r) ~= "table" then return nil end
+  return {
+    image = r.image, title = r.title, text = r.text, markdown = r.markdown,
+    mono = r.mono and true or false, meta = plain(r.meta),
+  }
+end
+
+function rt.header(name, arg)
+  local h = picker(name).header
+  if type(h) == "function" then h = h(context(name, "header", "", arg)) end
+  if type(h) == "string" then return { title = h } end
+  if type(h) ~= "table" then return nil end
+  return { title = h.title, subtitle = h.subtitle, badge = h.badge }
+end
+
+return rt
+"##
