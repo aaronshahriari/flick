@@ -147,6 +147,8 @@ priv linear struct App {
     /// The pointer moved since the panel opened: until then a row under it isn't selected.
     pointer: Option<(f32, f32)>
     warned_hotkeys: bool
+    /// macOS: what each registered hotkey opens, by its id.
+    hotkey_pickers: Vec<str>
     /// When the command that opened the panel came in, to log how long the first frame took.
     opened_ns: u64
 }
@@ -154,7 +156,7 @@ priv linear struct App {
 priv fn now_ns() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() }
 
 /// Run until `flick quit`. Gives the exit status.
-pub fn daemon(dirs: flick.sys.Dirs) -> u8 needs { ui.WindowHost, ui.WaylandHost, flick.lua.Shim, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Unix, std.sys.Threads } {
+pub fn daemon(dirs: flick.sys.Dirs) -> u8 needs { ui.WindowHost, ui.WaylandHost, flick.mac.Mac, flick.lua.Shim, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Unix, std.sys.Threads } {
     if is_running(dirs) { std.sys.Stdio.eprintln("${flick.sys.NAME}: already running"); return 1 }
     dirs.log("starting, config ${dirs.config}")
     let started = now_ns()
@@ -165,7 +167,7 @@ pub fn daemon(dirs: flick.sys.Dirs) -> u8 needs { ui.WindowHost, ui.WaylandHost,
     }
 }
 
-priv fn serve(dirs: flick.sys.Dirs, move win: Window, move listener: std.os.Fd, started: u64) needs { ui.WindowHost, ui.WaylandHost, flick.lua.Shim, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Unix, std.sys.Threads } {
+priv fn serve(dirs: flick.sys.Dirs, move win: Window, move listener: std.os.Fd, started: u64) needs { ui.WindowHost, ui.WaylandHost, flick.mac.Mac, flick.lua.Shim, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Unix, std.sys.Threads } {
     let events = std.sync.Channel.unbounded<Event>()
     let wakes = Vec.new_linear<Wake>()
     let threads = Vec.new_linear<std.sys.Thread<()>>()
@@ -173,7 +175,7 @@ priv fn serve(dirs: flick.sys.Dirs, move win: Window, move listener: std.os.Fd, 
     let jobs = std.sync.Channel.unbounded<ImageJob>()
     let app = App {
         l: Launcher.new(), win: move win, lua: requests.sink(), images: jobs.sink()
-        dirs: dirs.clone(), dirty: false, blurred_ns: 0, quit: false, pointer: .None, warned_hotkeys: false, opened_ns: 0
+        dirs: dirs.clone(), dirty: false, blurred_ns: 0, quit: false, pointer: .None, warned_hotkeys: false, hotkey_pickers: [], opened_ns: 0
     }
     start(mut threads, "lua", LuaJob { requests: move requests, out: outbox(events, app.win, mut wakes), dirs: dirs.clone(), wayland: std.sys.Env.var("WAYLAND_DISPLAY") is .Some(_) }, { move j => run_lua(move j) })
     start(mut threads, "images", ImageWork { jobs: move jobs, out: outbox(events, app.win, mut wakes) }, { move j => run_images(move j) })
@@ -247,9 +249,15 @@ priv fn App.host_event(mut a: App, ev: ui.engine.HostEvent) needs { ui.WindowHos
         a.win.resize(ev.a.to_f32() / 16.0, ev.b.to_f32() / 16.0)
     } else if ev.kind == ui.engine.EV_KEY || ev.kind == ui.engine.EV_TEXT {
         if key_of(ev) is .Some((key, text)) { a.l.key(key, text, now) }
+    } else if ev.kind == ui.engine.EV_HOTKEY {
+        let .Some(picker) = a.hotkey_pickers.get_cloned(ev.a.to_u64()) else { return }
+        a.opened_ns = now
+        let r = a.l.command(.Toggle { picker }, now)
+        if r != "ok" { a.l.effects.push(.Log("hotkey: $r")) }
     } else if ev.kind == ui.engine.EV_QUIT {
-        // The host's Ctrl+Q, which is the config's to use.
-        a.l.key("ctrl-q", "", now)
+        // macOS asks us to quit, at logout for example. On Linux it's the host's Ctrl+Q, which is
+        // the config's to use.
+        if std.os.macos() { a.quit = true } else { a.l.key("ctrl-q", "", now) }
     } else if ev.kind == ui.engine.EV_BLUR || ev.kind == ui.engine.EV_FOCUS {
         a.blurred_ns = if ev.kind == ui.engine.EV_BLUR { now } else { 0 }
         return
@@ -278,14 +286,14 @@ priv fn App.host_event(mut a: App, ev: ui.engine.HostEvent) needs { ui.WindowHos
 }
 
 /// Carry out what the launcher asked for. Doing one can ask for more.
-priv fn App.run_effects(mut a: App) needs { ui.WindowHost, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+priv fn App.run_effects(mut a: App) needs { ui.WindowHost, flick.mac.Mac, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let i: u64 = 0
     while i < a.l.effects.len() {
         match a.l.effects[i] {
             .Lua(r) => { let _ = (a.lua.try_send(r.clone())).is_ok() }
             .Show => {
                 a.pointer = if a.win.visible { a.pointer } else { .None }
-                a.win.show(a.l.theme().blur)
+                a.win.show(a.l)
             }
             .Hide => a.win.hide()
             .Quit => a.quit = true
@@ -301,7 +309,7 @@ priv fn App.run_effects(mut a: App) needs { ui.WindowHost, std.sys.Fs, std.sys.C
     a.l.effects.clear()
 }
 
-priv fn App.draw(mut a: App) needs { ui.WindowHost, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+priv fn App.draw(mut a: App) needs { ui.WindowHost, flick.mac.Mac, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     if !a.dirty || !a.win.visible { return }
     a.dirty = false
     for j in a.win.draw(mut a.l) { let _ = a.images.try_send(j.clone()).is_ok() }
@@ -311,14 +319,30 @@ priv fn App.draw(mut a: App) needs { ui.WindowHost, std.sys.Fs, std.sys.Clock, s
     }
 }
 
-/// Wayland apps can't take global keys: the compositor runs `flick toggle` instead.
-priv fn App.hotkeys(mut a: App) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+/// Register the config's global hotkeys. Wayland apps can't: there the compositor runs
+/// `flick toggle` instead.
+priv fn App.hotkeys(mut a: App) needs { ui.WindowHost, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let .Some(c) = a.l.config else { return }
-    if c.hotkeys.is_empty() || a.warned_hotkeys || std.os.macos() { return }
-    a.warned_hotkeys = true
-    let list: Vec<str> = []
-    for h in c.hotkeys { list.push("${h.spec} -> ${h.picker}") }
-    a.dirs.log("hotkey: ignored on Linux (${std.text.join(list, ", ")}); bind `${flick.sys.NAME} toggle <picker>` in your compositor")
+    if !std.os.macos() {
+        if c.hotkeys.is_empty() || a.warned_hotkeys { return }
+        a.warned_hotkeys = true
+        let list: Vec<str> = []
+        for h in c.hotkeys { list.push("${h.spec} -> ${h.picker}") }
+        a.dirs.log("hotkey: ignored on Linux (${std.text.join(list, ", ")}); bind `${flick.sys.NAME} toggle <picker>` in your compositor")
+        return
+    }
+    for i in 0..a.hotkey_pickers.len() { let _ = a.win.sh.unregister_hotkey(i.to_u32()) }
+    a.hotkey_pickers.clear()
+    for h in c.hotkeys {
+        // The id is the picker's place in the list, even for one that failed.
+        let id = a.hotkey_pickers.len().to_u32()
+        a.hotkey_pickers.push(h.picker.clone())
+        let .Some(k) = flick.core.parse_hotkey(h.spec) else { a.dirs.log("hotkey: can't read \"${h.spec}\""); continue }
+        let .Some(code) = flick.mac.key_code(k.key) else { a.dirs.log("hotkey: ${h.spec}: no key called \"${k.key}\""); continue }
+        if !a.win.sh.register_hotkey(id, code, ui.Mods { cmd: k.cmd, shift: k.shift, opt: k.alt, ctrl: k.ctrl }) {
+            a.dirs.log("hotkey: ${h.spec} -> ${h.picker}: macOS refused it; is another app using it?")
+        }
+    }
 }
 
 /// Start a thread that runs until the process ends.

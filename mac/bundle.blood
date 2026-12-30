@@ -1,4 +1,0 @@
-namespace flick.mac
-
-/// The bundle id the login items hang off.
-pub const BUNDLE: str = "com.aaronshahriari.flick-blood"

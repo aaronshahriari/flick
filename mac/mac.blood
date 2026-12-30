@@ -1,0 +1,173 @@
+/// macOS, for the rest of flick.
+namespace flick.mac
+
+/// The bundle id, which the login items hang off.
+pub const BUNDLE: str = "com.aaronshahriari.flick-blood"
+
+/// Only from the main thread, except the clipboard.
+pub extern service Mac {
+    priv fn exec_real() = "fl_mac_exec_from_bundle"
+    priv fn uid() -> u32 = "fl_mac_uid"
+    priv fn screen(main: i32, mut out: [f64]) -> i32 = "fl_mac_screen"
+    priv fn prepare() = "fl_mac_prepare_panel"
+    priv fn place(x: f64, y: f64, w: f64, h: f64) = "fl_mac_place"
+    priv fn show_drawn() = "fl_mac_reveal"
+    priv fn blur(on: i32, radius: f64) = "fl_mac_blur"
+    priv fn clip_count() -> i64 = "fl_mac_clip_count"
+    priv fn clip_read(max_image: u64, give: (u32, [u8], std.ffi.Ctx) -> i32, ctx: std.ffi.Ctx) -> i32 = "fl_mac_clip_read"
+    priv fn clip_write(kind: u32, bytes: [u8]) -> i32 = "fl_mac_clip_write"
+    priv fn trusted(prompt: i32) -> i32 = "fl_mac_accessibility"
+    priv fn paste() -> i32 = "fl_mac_press_paste"
+    priv fn login(op: i32, label: [u8], mut err: [u8]) -> i32 = "fl_mac_login"
+}
+
+/// Started through a symlink: start again as the file inside the app, or macOS won't treat us as it.
+pub fn exec_from_bundle() needs { Mac } { Mac.exec_real() }
+
+// ---- the panel ----
+
+/// In AppKit's points: y counts up from the bottom of the main screen.
+@derive(Copy, Eq, Show)
+pub struct Frame { pub x: f64, pub y: f64, pub w: f64, pub h: f64 }
+
+/// Where the panel goes on the part of the screen that's free of the menu bar and Dock.
+pub fn frame_in(free: Frame, cfg: flick.core.WindowCfg, height: f32) -> Frame {
+    let w = std.num.min(cfg.width.to_f64(), free.w)
+    let h = std.num.min(height.to_f64(), free.h)
+    // The config counts down from the top.
+    let top = free.y + free.h - (free.h - h) * cfg.y.to_f64() - cfg.offset_y.to_f64()
+    Frame { x: free.x + (free.w - w) * cfg.x.to_f64() + cfg.offset_x.to_f64(), y: top - h, w, h }
+}
+
+pub fn panel_frame(cfg: flick.core.WindowCfg, height: f32) -> Option<Frame> needs { Mac } {
+    let f: [f64; 4] = [0.0; 4]
+    if Mac.screen(if cfg.screen == .Main { 1 } else { 0 }, mut f) == 0 { return .None }
+    .Some(frame_in(Frame { x: f[0], y: f[1], w: f[2], h: f[3] }, cfg, height))
+}
+
+/// Once, after opening the window.
+pub fn prepare_panel() needs { Mac } { Mac.prepare() }
+
+/// Hidden, it stays invisible until `reveal`, so what it showed last doesn't flash.
+pub fn place(f: Frame) needs { Mac } { Mac.place(f.x, f.y, f.w, f.h) }
+pub fn reveal() needs { Mac } { Mac.show_drawn() }
+pub fn set_blur(on: bool, radius: f32) needs { Mac } { Mac.blur(if on { 1 } else { 0 }, radius.to_f64()) }
+
+/// The key's position code, for a global hotkey.
+pub fn key_code(key: str) -> Option<u32> {
+    let names: [str; 74] = [
+        "a", "s", "d", "f", "h", "g", "z", "x", "c", "v", "b", "q", "w", "e", "r", "y", "t", "1", "2", "3", "4", "6", "5", "=", "9", "7"
+        "-", "8", "0", "]", "o", "u", "[", "i", "p", "enter", "l", "j", "'", "k", ";", "\\", ",", "/", "n", "m", ".", "tab", "space", "`"
+        "backspace", "escape", "f5", "f6", "f7", "f3", "f8", "f9", "f11", "f10", "f12", "home", "pageup", "delete", "f4", "end", "f2"
+        "pagedown", "f1", "left", "right", "down", "up", "f13"
+    ]
+    let codes: [u32; 74] = [
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26
+        27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50
+        51, 53, 96, 97, 98, 99, 100, 101, 103, 109, 111, 115, 116, 117, 118, 119, 120
+        121, 122, 123, 124, 125, 126, 105
+    ]
+    for i in 0..names.len { if names[i] == key { return .Some(codes[i]) } }
+    .None
+}
+
+// ---- the clipboard ----
+
+@derive(Eq, Show)
+pub enum Clip { Text { text: str }, Files { urls: Vec<str> }, Image { png: Vec<u8> } }
+
+@derive(Eq, Show)
+pub enum PasteRead {
+    Clip { clip: Clip }
+    /// Nothing worth keeping: empty, or marked as private by a password manager.
+    Skip
+    /// Something is there, but macOS's clipboard privacy said no.
+    Blocked
+}
+
+/// Goes up whenever anything writes the clipboard. Reading it never asks the user anything.
+pub fn clip_count() -> i64 needs { Mac } { Mac.clip_count() }
+
+pub fn clip_read(max_image: u64) -> PasteRead needs { Mac } {
+    let kind: u32 = 0
+    let data: Vec<Vec<u8>> = []
+    let r = Mac.clip_read(max_image, { k, bytes, _ctx =>
+        kind = k
+        data.push(bytes.to_vec())
+        0
+    }, std.ffi.Ctx.null())
+    if r == 2 { return .Blocked }
+    if r == 0 || data.is_empty() { return .Skip }
+    match kind {
+        1 => .Clip { clip: .Text { text: std.text.from_utf8_lossy(data[0]) } }
+        2 => .Clip { clip: .Files { urls: [std.text.from_utf8_lossy(d) for d in data] } }
+        _ => .Clip { clip: .Image { png: data[0].clone() } }
+    }
+}
+
+pub fn clip_write(c: Clip) needs { Mac } fails { flick.sys.Error } {
+    let ok = match c {
+        .Text { text } => Mac.clip_write(1, text)
+        .Files { urls } => Mac.clip_write(2, std.text.join(urls, "\n"))
+        .Image { png } => Mac.clip_write(3, png)
+    }
+    if ok == 0 { fail flick.sys.Error { msg: "macOS didn't take the clipboard write" } }
+}
+
+/// May we press keys in other apps? With `prompt`, macOS asks the user when we may not.
+pub fn accessibility(prompt: bool) -> bool needs { Mac } { Mac.trusted(if prompt { 1 } else { 0 }) != 0 }
+
+/// Cmd+V in the app that has the keyboard.
+pub fn press_paste() needs { Mac } fails { flick.sys.Error } {
+    if Mac.paste() == 0 { fail flick.sys.Error { msg: "can't create a key press" } }
+}
+
+// ---- login items ----
+
+@derive(Copy, Eq, Show)
+pub enum LoginStatus { Off, On, NeedsApproval, NotFound }
+
+pub fn LoginStatus.describe(s: LoginStatus) -> str {
+    match s {
+        .Off => "off"
+        .On => "on"
+        .NeedsApproval => "waiting for approval in System Settings, General, Login Items"
+        .NotFound => "not found: run it from the app in /Applications"
+    }
+}
+
+priv fn login(op: i32, label: str) -> LoginStatus needs { Mac } fails { flick.sys.Error } {
+    if !std.os.macos() { fail flick.sys.Error { msg: "login items are for macOS; on Linux use a systemd user unit" } }
+    let err: [u8; 512] = [0; 512]
+    let r = Mac.login(op, label, mut err)
+    if r < 0 {
+        let n: u64 = 0
+        while n < err.len && err[n] != 0 { n += 1 }
+        fail flick.sys.Error { msg: std.text.from_utf8_lossy(err[0..n]) }
+    }
+    match r { 1 => .On, 2 => .NeedsApproval, 3 => .NotFound, _ => .Off }
+}
+
+pub fn login_status(label: str) -> LoginStatus needs { Mac } fails { flick.sys.Error } { login(0, label)? }
+
+/// Turn it on, or restart it when it's on already, so a new version takes over.
+pub fn login_enable(label: str) -> LoginStatus needs { Mac, std.sys.Process } fails { flick.sys.Error } {
+    if login(0, label)? == .On { login_restart(label); return .On }
+    match try login(1, label) {
+        .Ok(s) => s
+        .Err(e) => {
+            // Refused until the user allows it, which only they can do.
+            if login(0, label)? != .NeedsApproval { fail flick.sys.Error { msg: "can't register $label: ${e.msg}" } }
+            let _ = login(3, label)?
+            .NeedsApproval
+        }
+    }
+}
+
+pub fn login_disable(label: str) needs { Mac } fails { flick.sys.Error } {
+    if login(0, label)? != .Off { let _ = login(2, label)? }
+}
+
+pub fn login_restart(label: str) needs { Mac, std.sys.Process } {
+    let _ = (try flick.sys.run(flick.sys.Cmd { argv: ["/bin/launchctl", "kickstart", "-k", "gui/${Mac.uid()}/$label"] })).ok()
+}

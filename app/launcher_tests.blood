@@ -232,5 +232,8 @@ test "key names" {
     assert key_of(ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 2, a: 13, ..ev }) == .Some(("shift-enter", ""))
     assert key_of(ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 0, a: 32, ..ev }) == .Some(("space", " "))
     assert key_of(ui.engine.HostEvent { kind: ui.engine.EV_TEXT, mods: 2, a: 0, b: 63, ..ev }) == .Some(("?", "?"))
+    // Option+O on macOS: "alt-o" for the config, or else the "ø" it types.
+    let option = key_of(ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 4, a: 111, b: 248, ..ev })
+    assert option == .Some(("alt-o", if std.os.macos() { "ø" } else { "" }))
     assert key_of(ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 0, a: 0xF72D, ..ev }) == .Some(("pagedown", ""))
 }

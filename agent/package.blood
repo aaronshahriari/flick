@@ -1,0 +1,5 @@
+/// The files `flick agent` installs, built into the binary.
+Package {
+    name: "flick.agent"
+    ffi: Ffi { symbols: ["fl_agent_*"], common: Link { c_sources: ["files.c"], c_flags: ["-std=gnu23", "-Wall"] } }
+}

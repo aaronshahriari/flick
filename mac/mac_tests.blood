@@ -1,0 +1,38 @@
+namespace flick.mac
+
+test "the panel's place, counted down from the top of the free space" {
+    let free = Frame { x: 100.0, y: 50.0, w: 1000.0, h: 800.0 }
+    let cfg = flick.core.WindowCfg { width: 600.0, x: 0.5, y: 0.0 }
+    assert frame_in(free, cfg, 200.0) == Frame { x: 300.0, y: 650.0, w: 600.0, h: 200.0 }
+    assert frame_in(free, flick.core.WindowCfg { y: 1.0, offset_x: 5.0, offset_y: -10.0, ..cfg }, 200.0) == Frame { x: 305.0, y: 60.0, w: 600.0, h: 200.0 }
+    // Never bigger than the screen.
+    assert frame_in(free, flick.core.WindowCfg { width: 5000.0, ..cfg }, 5000.0) == free
+}
+
+test "key codes" {
+    for (key, code) in [("a", 0u32), ("g", 5), ("space", 49), ("5", 23), ("enter", 36), ("backspace", 51), ("escape", 53), ("f1", 122), ("f5", 96), ("up", 126), ("f13", 105)] {
+        assert key_code(key) == .Some(code)
+    }
+    assert key_code("nope") is .None
+}
+
+test "the clipboard keeps text, files and images, and skips what's private" {
+    if !std.os.macos() { return }
+    provide { Mac } {
+        let n = clip_count()
+        clip_write(.Text { text: "héllo\n世界" })?
+        assert clip_count() > n
+        assert clip_read(1000) == .Clip { clip: .Text { text: "héllo\n世界" } }
+        clip_write(.Files { urls: ["file:///tmp/a%20b.txt", "file:///usr/bin/true"] })?
+        assert clip_read(1000) == .Clip { clip: .Files { urls: ["file:///tmp/a%20b.txt", "file:///usr/bin/true"] } }
+        clip_write(.Image { png: PNG.to_vec() })?
+        assert clip_read(1000) == .Clip { clip: .Image { png: PNG.to_vec() } }
+        assert clip_read(10) == .Skip
+    }
+}
+
+/// One black pixel.
+priv const PNG: [u8; 67] = [
+    137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 0, 0, 0, 0, 58, 126, 155, 85, 0, 0, 0, 10
+    73, 68, 65, 84, 120, 156, 99, 96, 0, 0, 0, 2, 0, 1, 72, 175, 164, 113, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130
+]

@@ -1,0 +1,267 @@
+/// `flick clip`: clipboard history on macOS, which can't tell anyone the clipboard changed. The
+/// watcher reads a counter twice a second and the contents only when it moves. Entries go to
+/// clipboard-history.json, newest first, shaped as Omarchy's on Linux, so lua/clip.lua reads both.
+namespace flick
+
+priv const CLIP_USAGE: str = """
+    ${flick.sys.NAME} clip: clipboard history (macOS)
+
+    USAGE:
+      ${flick.sys.NAME} clip service on|off|status  record the clipboard from login on
+      ${flick.sys.NAME} clip watch                  record the clipboard until stopped
+      ${flick.sys.NAME} clip copy N                 put entry N back on the clipboard
+      ${flick.sys.NAME} clip paste N                copy entry N and press Cmd+V in the app in front
+                                          (needs Accessibility)
+      ${flick.sys.NAME} clip delete N               forget entry N
+      ${flick.sys.NAME} clip clear                  forget everything
+      ${flick.sys.NAME} clip path                   print the history file
+
+    Entries are numbered from 0, newest first. Load the picker in init.lua with
+    require("clip").setup().
+
+    Skipped: what a password manager marks as private, blank text, text over 1 MB, images over
+    32 MB. Keeps the newest 300. A PNG that a screenshot tool copies from a scratch folder is kept as
+    an image, so the history still has it after the tool replaces the file.
+
+    On Linux, Omarchy keeps the history and the picker reads its file.
+    """
+
+priv const MAX_ENTRIES: u64 = 300
+priv const MAX_TEXT: u64 = 1 << 20
+priv const MAX_IMAGE: u64 = 32 << 20
+
+/// Copied files are text, one file:// URL a line, as Omarchy keeps them.
+@derive(Eq, Show)
+pub struct Entry {
+    /// The text, or the image's path.
+    pub what: str
+    pub image: bool = false
+    /// Unix seconds.
+    pub time: Option<u64> = .None
+}
+
+pub fn clip_main(d: flick.sys.Dirs, args: Vec<str>) -> u8 needs { flick.mac.Mac, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let r = try clip_command(d, args)
+    match r { .Ok(s) => if s.is_empty() { 0 } else { say(s) }, .Err(e) => complain(e.msg) }
+}
+
+priv fn clip_command(d: flick.sys.Dirs, args: Vec<str>) -> str needs { flick.mac.Mac, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { flick.sys.Error } {
+    let cmd = args.get_cloned(0) ?? "help"
+    if cmd == "help" || cmd == "-h" || cmd == "--help" { return CLIP_USAGE }
+    if !(cmd is "watch" | "service" | "copy" | "paste" | "delete" | "clear" | "path") { fail flick.sys.Error { msg: "unknown clip command \"$cmd\"\n\n$CLIP_USAGE" } }
+    if !std.os.macos() { fail flick.sys.Error { msg: "the clipboard watcher is for macOS. On Linux, Omarchy keeps the history and lua/clip.lua reads it" } }
+    match cmd {
+        "watch" => clip_watch(d)?
+        "service" => login_item("clipboard", "clip-watch", args.get_cloned(1) ?? "status")?
+        "path" => history_path(d)
+        "clear" => { save_history(d, [])?; "" }
+        _ => {
+            let n: Option<u64> = if args.len() > 1 { try std.num.parse_u64(args[1]) } else { .None }
+            let .Some(i) = n else { fail flick.sys.Error { msg: "usage: ${flick.sys.NAME} clip $cmd N, where 0 is the newest entry" } }
+            let h = load_history(d)
+            if i >= h.len() { fail flick.sys.Error { msg: "no entry $i; there are ${h.len()}" } }
+            if cmd == "delete" {
+                let _ = try h.remove(i)
+                save_history(d, h)?
+                return ""
+            }
+            flick.mac.clip_write(entry_clip(h[i])?)?
+            if cmd == "paste" { press_paste()? }
+            ""
+        }
+    }
+}
+
+priv fn press_paste() needs { flick.mac.Mac, std.sys.Clock } fails { flick.sys.Error } {
+    // macOS shows its own prompt the first time.
+    if !flick.mac.accessibility(true) {
+        fail flick.sys.Error { msg: "copied, but can't press Cmd+V: allow the app in System Settings, Privacy & Security, Accessibility" }
+    }
+    // Let the panel close and the app underneath get its keyboard back.
+    std.sys.Clock.sleep(std.time.millis(150))
+    flick.mac.press_paste()?
+}
+
+// ---- the history file ----
+
+priv fn history_path(d: flick.sys.Dirs) -> str { std.path.join(d.state, "clipboard-history.json") }
+priv fn clip_images(d: flick.sys.Dirs) -> str { std.path.join(d.state, "clipboard-images") }
+
+pub fn decode_history(json: [u8]) -> Option<Vec<Entry>> {
+    let .Ok(all) = try std.json.Value.parse_bytes(json) else { return .None }
+    if !all.is_array() { return .None }
+    let out: Vec<Entry> = []
+    for i in 0..all.len() {
+        let .Some(v) = all.at_view(i) else { continue }
+        let image = json_text(v, "type") == "image"
+        let what = json_text(v, if image { "path" } else { "text" })
+        let time: Option<u64> = if v.get_view("time") is .Some(t) { t.as_u64() } else { .None }
+        out.push(Entry { what, image, time })
+    }
+    .Some(out)
+}
+
+priv fn json_text(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(t) { t.as_str() ?? "" } else { "" }
+}
+
+pub fn encode_history(h: Vec<Entry>) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str("[")
+    for i in 0..h.len() {
+        if i > 0 { b.push_str(",") }
+        b.push_str(if h[i].image { "{\"type\":\"image\",\"path\":" } else { "{\"type\":\"text\",\"text\":" })
+        std.json.push_str(mut b, h[i].what)
+        if h[i].image { b.push_str(",\"mime\":\"image/png\"") }
+        if h[i].time is .Some(t) { b.push_str(",\"time\":"); b.push_u64(t) }
+        b.push_str("}")
+    }
+    b.push_str("]")
+    b
+}
+
+pub fn load_history(d: flick.sys.Dirs) -> Vec<Entry> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let path = history_path(d)
+    let .Some(b) = flick.sys.read_file(path) else { return [] }
+    if decode_history(b) is .Some(h) { return h.clone() }
+    // Keep what we can't read instead of writing over it.
+    let _ = (try std.sys.Fs.rename(path, "$path.bad")).ok()
+    d.log("clip: $path is unreadable; moved to $path.bad")
+    []
+}
+
+/// Write the newest entries, then drop images nothing points at.
+priv fn save_history(d: flick.sys.Dirs, h: Vec<Entry>) needs { std.sys.Fs } fails { flick.sys.Error } {
+    let kept: Vec<Entry> = [h[i].clone() for i in 0..std.num.min(h.len(), MAX_ENTRIES)]
+    flick.sys.write_atomic(history_path(d), encode_history(kept))?
+    let used: Set<str> = Set.new()
+    for e in kept { if e.image { let _ = used.insert(e.what.clone()) } }
+    for n in flick.sys.list_dir(clip_images(d)) {
+        let p = std.path.join(clip_images(d), n)
+        if n.ends_with(".png") && !used.contains(p) { let _ = (try std.sys.Fs.remove(p)).ok() }
+    }
+}
+
+/// Put `c` at the top. What's there already moves up instead of showing twice.
+pub fn record(d: flick.sys.Dirs, c: flick.mac.Clip) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { flick.sys.Error } {
+    let time = Option.Some(std.sys.Clock.wall().ns.to_u64() / 1_000_000_000)
+    let e = match c {
+        .Text { text } => {
+            if text.trim().is_empty() || text.len() > MAX_TEXT { return }
+            Entry { what: text.clone(), time }
+        }
+        .Files { urls } => {
+            if urls.is_empty() { return }
+            if scratch_png(d, urls) is .Some(png) { record(d, .Image { png: png.clone() })?; return }
+            Entry { what: std.text.join(urls, "\n"), time }
+        }
+        .Image { png } => {
+            if png.is_empty() || png.len() > MAX_IMAGE { return }
+            let path = std.path.join(clip_images(d), "${flick.sys.sha1_hex(png)}.png")
+            if !flick.sys.exists(path) { flick.sys.write_atomic(path, png)? }
+            Entry { what: path, image: true, time }
+        }
+    }
+    let h = load_history(d)
+    h.retain { o => !(o.image == e.image && o.what == e.what) }
+    let all: Vec<Entry> = [e]
+    all.append_move(move h)
+    save_history(d, all)?
+}
+
+/// Text that's only file:// URLs, one a line, goes back as files.
+pub fn entry_clip(e: Entry) -> flick.mac.Clip needs { std.sys.Fs } fails { flick.sys.Error } {
+    if e.image {
+        let .Some(png) = flick.sys.read_file(e.what) else { fail flick.sys.Error { msg: "can't read ${e.what}" } }
+        return .Image { png }
+    }
+    let urls: Vec<str> = []
+    for l in e.what.lines() {
+        let u = l.trim()
+        if u.is_empty() { continue }
+        if !u.starts_with("file://") { return .Text { text: e.what.clone() } }
+        urls.push(u)
+    }
+    if urls.is_empty() { .Text { text: e.what.clone() } } else { .Files { urls } }
+}
+
+/// Screenshot tools copy the file they just saved in a scratch folder, not the pixels, and replace
+/// it with the next shot. One PNG from such a folder is kept as an image.
+priv fn scratch_png(d: flick.sys.Dirs, urls: Vec<str>) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if urls.len() != 1 { return .None }
+    let .Some(path) = url_path(urls[0]) else { return .None }
+    if !path.lower().ends_with(".png") { return .None }
+    let scratch = false
+    for dir in ["${d.home}/Library/", "${d.tmp}/", "/tmp/", "/private/tmp/", "/var/folders/", "/private/var/folders/"] {
+        if path.starts_with(dir) { scratch = true }
+    }
+    if !scratch { return .None }
+    let .Some(b) = flick.sys.read_file(path) else { return .None }
+    let magic: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10]
+    if b.len() < 8 || b.len() > MAX_IMAGE || !std.bytes.eq(b.view_of()[0..8], magic) { return .None }
+    .Some(b.clone())
+}
+
+/// "file:///a%20b.png" is "/a b.png".
+pub fn url_path(url: str) -> Option<str> {
+    if !url.starts_with("file://") { return .None }
+    let rest = url[7..url.len()].clone()
+    if rest.starts_with("localhost") { rest = rest[9..rest.len()].clone() }
+    if !rest.starts_with("/") { return .None }
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < rest.len() {
+        if rest.byte(i) == '%' && i + 2 < rest.len() {
+            let hex: Option<u64> = try std.num.parse_u64_radix(rest[i + 1..i + 3], 16)
+            if hex is .Some(v) { out.push(v.to_u8()); i += 3; continue }
+        }
+        out.push(rest.byte(i))
+        i += 1
+    }
+    (try std.text.from_utf8(out)).ok()
+}
+
+// ---- the watcher ----
+
+priv fn clip_watch(d: flick.sys.Dirs) -> str needs { flick.mac.Mac, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { flick.sys.Error } {
+    // One at a time. A second one ends well, so launchd doesn't keep starting it.
+    flick.sys.mkdir(d.state)?
+    let got = try { std.sys.Fs.try_lock_path(std.path.join(d.state, "clip-watch.lock"))? } catch {
+        std.sys.IoError { path, kind } => fail flick.sys.Error { msg: "can't lock $path: $kind" }
+    }
+    let .Some(lock) = got else {
+        std.sys.Stdio.eprintln("${flick.sys.NAME}: a clipboard watcher is already running")
+        return ""
+    }
+    defer std.sys.Fs.Lock.release(move lock)
+    d.log("clip: watching the clipboard")
+    let last: i64 = -1
+    let warned = false
+    while true {
+        let n = flick.mac.clip_count()
+        if n != last {
+            last = n
+            match flick.mac.clip_read(MAX_IMAGE) {
+                .Clip { clip } => if (try record(d, clip)) is .Err(e) { d.log("clip: ${e.msg}") }
+                .Skip => ()
+                .Blocked => if !warned {
+                    warned = true
+                    d.log("clip: macOS gave nothing for the clipboard. Allow the app in System Settings, Privacy & Security, Paste from Other Apps")
+                }
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(500))
+    }
+    ""
+}
+
+/// `on`, `off` or `status` for one of the login items inside the app.
+priv fn login_item(what: str, item: str, cmd: str) -> str needs { flick.mac.Mac, std.sys.Process } fails { flick.sys.Error } {
+    let label = if item.is_empty() { flick.mac.BUNDLE } else { "${flick.mac.BUNDLE}.$item" }
+    match cmd {
+        "on" => "$what ${flick.mac.login_enable(label)?.describe()}"
+        "off" => { flick.mac.login_disable(label)?; "$what off" }
+        "status" => "$what ${flick.mac.login_status(label)?.describe()}"
+        _ => fail flick.sys.Error { msg: "unknown service command \"$cmd\"; on, off or status" }
+    }
+}

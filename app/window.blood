@@ -40,13 +40,14 @@ pub struct Window {
 /// The layer-shell namespace, which Hyprland's layer rules match.
 pub fn title_for(blur: bool) -> str { if blur { "${flick.sys.NAME}-blur" } else { flick.sys.NAME } }
 
-pub fn Window.open(blur: bool) -> Option<Window> needs { ui.WindowHost, ui.WaylandHost } {
+pub fn Window.open(blur: bool) -> Option<Window> needs { ui.WindowHost, ui.WaylandHost, flick.mac.Mac } {
     let sh = ui.Window.open_layer(800.0, 600.0, title_for(blur), .Dark, .FloatingPanel { start_hidden: true }, ui.WaylandOptions {
         layer: .Some(.Overlay), top: .Some(0), right: .Some(0), bottom: .Some(0), left: .Some(0)
         exclusive_zone: -1, keyboard: .Exclusive
     })
     if !sh.is_open() { return .None }
     let overlay = sh.uses_layer_shell()
+    if std.os.macos() { flick.mac.prepare_panel() }
     .Some(Window { sh: move sh, ui: ui.Scene.new<NoMsg>(800.0, 600.0), overlay, w: 800.0, h: 600.0 })
 }
 
@@ -66,7 +67,8 @@ pub fn Window.use_fonts(mut w: Window, t: flick.core.Theme) needs { ui.WindowHos
 
 /// The macOS names in the default theme mean "the system's font".
 priv fn family(name: str, system: str) -> str {
-    if !std.os.macos() && (name == ".SystemUIFont" || name == "Menlo") { system.clone() } else { name.clone() }
+    if std.os.macos() { return if name == ".SystemUIFont" { ".AppleSystemUIFont" } else { name.clone() } }
+    if name == ".SystemUIFont" || name == "Menlo" { system.clone() } else { name.clone() }
 }
 
 pub layer HostMeasure(host: u64): Measure needs { ui.WindowHost } {
@@ -81,7 +83,7 @@ pub fn image_key(path: str, w: f32, h: f32, scale: f32) -> str { "${(w * scale).
 pub struct ImageJob { pub key: str, pub path: str, pub w: u32, pub h: u32 }
 
 /// Lay out and draw what the launcher shows. Gives the images it still needs.
-pub fn Window.draw(mut w: Window, mut l: Launcher) -> Vec<ImageJob> needs { ui.WindowHost } {
+pub fn Window.draw(mut w: Window, mut l: Launcher) -> Vec<ImageJob> needs { ui.WindowHost, flick.mac.Mac } {
     let t = l.theme()
     w.use_fonts(t)
     let cfg = if l.picker is .Some(p) { p.window } else { flick.core.WindowCfg {} }
@@ -96,6 +98,7 @@ pub fn Window.draw(mut w: Window, mut l: Launcher) -> Vec<ImageJob> needs { ui.W
     let jobs = w.wanted_images()
     w.ui.invalidate()
     w.flush()
+    if std.os.macos() { flick.mac.reveal() }
     jobs
 }
 
@@ -143,11 +146,27 @@ pub fn Window.flush(mut w: Window) needs { ui.WindowHost } {
     let _ = w.sh.present(mut w.ui, kind, false)
 }
 
-pub fn Window.show(mut w: Window, blur: bool) needs { ui.WindowHost } {
+/// Bring the panel up for the picker that's open, or move it there.
+pub fn Window.show(mut w: Window, l: Launcher) needs { ui.WindowHost, flick.mac.Mac } {
+    if std.os.macos() {
+        w.place(l)
+    } else if !w.visible {
+        let _ = w.sh.set_title(title_for(l.theme().blur))
+    }
     if w.visible { return }
-    let _ = w.sh.set_title(title_for(blur))
     w.sh.set_visible(true)
     w.visible = true
+}
+
+/// macOS: the window is the panel, so size and move it.
+priv fn Window.place(mut w: Window, l: Launcher) needs { ui.WindowHost, flick.mac.Mac } {
+    let .Some(p) = l.picker else { return }
+    let .Some(f) = flick.mac.panel_frame(p.window, panel_height(p)) else { return }
+    let whole = flick.mac.Frame { x: std.f64.round(f.x), y: std.f64.round(f.y), w: std.f64.round(f.w), h: std.f64.round(f.h) }
+    w.sh.set_logical_size(whole.w.to_u32(), whole.h.to_u32())
+    flick.mac.place(whole)
+    flick.mac.set_blur(p.theme.blur && p.theme.background.a < 255, p.theme.radius)
+    w.resize(whole.w.to_f32(), whole.h.to_f32())
 }
 
 pub fn Window.hide(mut w: Window) needs { ui.WindowHost } {
@@ -224,7 +243,9 @@ pub fn key_of(ev: ui.engine.HostEvent) -> Option<(str, str)> {
     let code: u32 = if ev.kind == ui.engine.EV_KEY { ev.a.to_u32() } else if ev.kind == ui.engine.EV_TEXT { ev.b.to_u32() } else { return .None }
     let typed = ev.kind == ui.engine.EV_TEXT
     let name = named_key(code) ?? std.text.from_scalar(code).lower()
-    let text = if ctrl || cmd { "" } else if typed { std.text.from_scalar(code) } else if code == 32 { " " } else { "" }
+    // Option types characters of its own on macOS, when the config has no use for the key.
+    let option = std.os.macos() && alt && !typed && ev.b >= 32
+    let text = if ctrl || cmd { "" } else if option { std.text.from_scalar(ev.b.to_u32()) } else if typed { std.text.from_scalar(code) } else if code == 32 { " " } else { "" }
     let key = ""
     if ctrl { key.push("ctrl-") }
     if alt { key.push("alt-") }

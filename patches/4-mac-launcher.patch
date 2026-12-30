@@ -1,0 +1,73 @@
+For a launcher on macOS: no Dock icon at launch for an LSUIElement app, the character Option types in the
+key event, and italic faces ("Family:italic") in Window.font.
+
+--- a/pkg/ui/mac/shell_mac.m
++++ b/pkg/ui/mac/shell_mac.m
+@@ -2417,7 +2417,9 @@
+     if (g_app_inited) return;
+     [NSApplication sharedApplication];
+     NSWindow.allowsAutomaticWindowTabbing = NO;
+-    [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
++    // An app that says it's an agent (LSUIElement) never gets a Dock icon, not even at launch.
++    bool agent = [[NSBundle.mainBundle objectForInfoDictionaryKey:@"LSUIElement"] boolValue];
++    [NSApp setActivationPolicy:agent ? NSApplicationActivationPolicyAccessory : NSApplicationActivationPolicyRegular];
+     g_app_delegate = [[UiAppDelegate alloc] init];
+     [NSApp setDelegate:g_app_delegate];
+     build_native_menus(g_app_delegate, title);
+@@ -3432,7 +3434,9 @@
+                             NSString *base = [e charactersByApplyingModifiers:0];
+                             uint32_t ch = first_scalar(base.length ? base : e.charactersIgnoringModifiers);
+                             if (ch >= 'A' && ch <= 'Z') ch += 32u;
+-                            if (ch >= 32u && ch < 0xF700u) inbox_push(dst, (HostEvent){ .kind = 7u, .mods = key_mods, .a = (int32_t)ch, .b = hw_kc, .t_ns = ts });
++                            // With Option alone, b is the character it types ("ø") instead of the key code.
++                            int32_t b = (mods & (1u | 8u)) ? hw_kc : (int32_t)first_scalar(e.characters);
++                            if (ch >= 32u && ch < 0xF700u) inbox_push(dst, (HostEvent){ .kind = 7u, .mods = key_mods, .a = (int32_t)ch, .b = b, .t_ns = ts });
+                         } else {
+                             // Typed text: the character with Shift and Option applied; AppKit's private-use
+                             // function keys (F1, Home, ...) are not text.
+--- a/pkg/ui/mac/metal_mac.m
++++ b/pkg/ui/mac/metal_mac.m
+@@ -1105,14 +1105,18 @@
+ 
+ // A descriptor for the family (or PostScript name) `name` at system weight w, or NULL when no
+ // installed font matches.
+-static CTFontDescriptorRef family_desc(CFStringRef name, uint8_t w) {
++static CTFontDescriptorRef family_desc(CFStringRef name, uint8_t w, bool italic) {
+     CTFontDescriptorRef found = NULL;
+     CFStringRef keys[2] = { kCTFontFamilyNameAttribute, kCTFontNameAttribute };
+     for (int k = 0; k < 2 && !found; k++) {
+         CGFloat wval = weight_trait(w);
+         CFNumberRef wn = CFNumberCreate(NULL, kCFNumberCGFloatType, &wval);
+-        CFMutableDictionaryRef traits = wn ? CFDictionaryCreateMutable(NULL, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks) : NULL;
++        CFMutableDictionaryRef traits = wn ? CFDictionaryCreateMutable(NULL, 2, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks) : NULL;
+         if (traits) CFDictionarySetValue(traits, kCTFontWeightTrait, wn);
++        CTFontSymbolicTraits slanted = kCTFontTraitItalic;
++        CFNumberRef sn = italic ? CFNumberCreate(NULL, kCFNumberSInt32Type, &slanted) : NULL;
++        if (traits && sn) CFDictionarySetValue(traits, kCTFontSymbolicTrait, sn);
++        if (sn) CFRelease(sn);
+         CFMutableDictionaryRef attrs = traits ? CFDictionaryCreateMutable(NULL, 2, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks) : NULL;
+         if (attrs) {
+             CFDictionarySetValue(attrs, keys[k], name);
+@@ -1157,9 +1161,11 @@
+     if (is_path) {
+         desc = file_desc(spec, spec_len);
+     } else {
+-        CFStringRef name = CFStringCreateWithBytes(NULL, spec, (CFIndex)spec_len, kCFStringEncodingUTF8, false);
++        // "Family:italic" asks for the family's slanted face.
++        bool italic = spec_len > 7 && memcmp(spec + spec_len - 7, ":italic", 7) == 0;
++        CFStringRef name = CFStringCreateWithBytes(NULL, spec, (CFIndex)(spec_len - (italic ? 7 : 0)), kCFStringEncodingUTF8, false);
+         if (name) {
+-            desc = family_desc(name, (uint8_t)(weight > 3 ? 3 : weight));
++            desc = family_desc(name, (uint8_t)(weight > 3 ? 3 : weight), italic);
+             CFRelease(name);
+         }
+     }
+@@ -1790,7 +1796,7 @@
+         } else {
+             CFStringRef fname = CFStringCreateWithBytes(NULL, family, (CFIndex)family_len, kCFStringEncodingUTF8, false);
+             if (fname) {
+-                desc = family_desc(fname, (uint8_t)(face > 3u ? 3u : face));
++                desc = family_desc(fname, (uint8_t)(face > 3u ? 3u : face), false);
+                 CFRelease(fname);
+             }
+         }

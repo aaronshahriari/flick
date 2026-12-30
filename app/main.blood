@@ -11,6 +11,9 @@ priv const USAGE: str = """
       ${flick.sys.NAME} hide                 hide the launcher
       ${flick.sys.NAME} reload               reload the Lua config
       ${flick.sys.NAME} list                 list picker names
+      ${flick.sys.NAME} agent ...            reply to coding agents in Rex (${flick.sys.NAME} agent help)
+      ${flick.sys.NAME} clip ...             clipboard history on macOS (${flick.sys.NAME} clip help)
+      ${flick.sys.NAME} service on|off|status  start at login (macOS)
       ${flick.sys.NAME} quit                 stop the daemon
 
     open, toggle and reload start the daemon if it isn't running. Bind them in your window
@@ -21,15 +24,18 @@ priv const USAGE: str = """
     """
 
 pub fn main() -> u8 {
-    provide { ui.WindowHost, ui.WaylandHost, flick.lua.Shim, flick.sys.SetEnv, std.sys.Host, std.sys.Threads.Live } {
+    provide { ui.WindowHost, ui.WaylandHost, flick.lua.Shim, flick.sys.SetEnv, flick.mac.Mac, flick.agent.Files, std.sys.ProcSys, std.sys.Host, std.sys.Threads.Live } {
+        flick.mac.exec_from_bundle()
         let args = std.os.args()
         let dirs = flick.sys.Dirs.find()
         let first = args.get_cloned(0) ?? "daemon"
+        let rest: Vec<str> = [args[i].clone() for i in 1..std.num.max(args.len(), 1)]
         match first {
             "daemon" | "run" => { flick.sys.fix_path(dirs); daemon(dirs) }
             "help" | "-h" | "--help" => say(USAGE)
-            // Not ported yet. The Rust version's `flick agent` keeps working beside this one.
-            "agent" | "clip" | "service" => complain("`$first` isn't in the Blood version yet")
+            "clip" => clip_main(dirs, rest)
+            "agent" => agent_main(dirs, rest)
+            "service" => match try login_item("service", "", rest.get_cloned(0) ?? "status") { .Ok(s) => say(s), .Err(e) => complain(e.msg) }
             _ => finish(try send_or_start(dirs, args))
         }
     }

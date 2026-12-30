@@ -1,0 +1,63 @@
+namespace flick
+
+priv fn clip_dirs(root: str) -> flick.sys.Dirs {
+    flick.sys.Dirs { home: root.clone(), config: "$root/init.lua", cache: "$root/cache", state: "$root/state", exe: "flick", tmp: "$root/tmp" }
+}
+
+test "the history reads and writes Omarchy's format" {
+    let json = r#"[{"type":"text","text":"hi"},{"type":"image","path":"/x.png","mime":"image/png","capturedAt":"Sunday 16:03"}]"#
+    let .Some(h) = decode_history(json) else { assert false; return }
+    assert h.len() == 2 && h[0] == Entry { what: "hi" } && h[1] == Entry { what: "/x.png", image: true }
+    assert std.text.from_utf8_lossy(encode_history([Entry { what: "a\"", time: .Some(5) }, h[1].clone()])) == r#"[{"type":"text","text":"a\"","time":5},{"type":"image","path":"/x.png","mime":"image/png"}]"#
+    assert decode_history("{") is .None && decode_history("{}") is .None
+}
+
+test "recording: newest first, no repeats, a limit, and images only while something uses them" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("flick-clip")?
+        defer std.r#test.TempDir.close(move dir)?
+        let d = clip_dirs(dir.path())
+        for t in ["a", "b", "a", "  \n"] { record(d, .Text { text: t.clone() })? }
+        record(d, .Image { png: [1, 2, 3] })?
+        let h = load_history(d)
+        assert h.len() == 3 && h[0].image && h[1].what == "a" && h[2].what == "b" && flick.sys.exists(h[0].what)
+        assert entry_clip(h[0])? == .Image { png: [1, 2, 3] }
+        for i in 0..305 { record(d, .Text { text: "$i" })? }
+        assert load_history(d).len() == 300 && !flick.sys.exists(h[0].what)
+        // What can't be read is kept aside.
+        flick.sys.write_file("${d.state}/clipboard-history.json", "oops")?
+        assert load_history(d).is_empty() && flick.sys.exists("${d.state}/clipboard-history.json.bad")
+    }
+}
+
+test "files: urls go back as files, and a scratch screenshot becomes an image" {
+    provide { std.sys.Host } {
+        assert entry_clip(Entry { what: "file:///a/b.txt\nfile:///c" })? == .Files { urls: ["file:///a/b.txt", "file:///c"] }
+        assert entry_clip(Entry { what: "file:///a\nnot a url" })? == .Text { text: "file:///a\nnot a url" }
+        assert url_path("file:///a%20b/c.png") == .Some("/a b/c.png") && url_path("file://localhost/x.png") == .Some("/x.png")
+        assert url_path("https://x/y.png") is .None
+
+        let dir = std.r#test.TempDir.with_prefix("flick-shot")?
+        defer std.r#test.TempDir.close(move dir)?
+        let d = clip_dirs(dir.path())
+        let png: Vec<u8> = [137, 80, 78, 71, 13, 10, 26, 10, 1]
+        flick.sys.write_file("${d.tmp}/shot 1.png", png)?
+        record(d, .Files { urls: ["file://${d.tmp}/shot%201.png"] })?
+        assert load_history(d)[0].image
+        record(d, .Files { urls: ["file:///usr/share/x.png"] })?
+        assert load_history(d)[0] == Entry { what: "file:///usr/share/x.png", time: load_history(d)[0].time }
+    }
+}
+
+test "rex: the newest build that has the file" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("flick-rex")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = "${dir.path()}/Versions"
+        for b in ["2116", "2147", "999"] { flick.sys.write_file("$root/$b/Rex Server.app/Contents/MacOS/rex", "")? }
+        flick.sys.write_file("$root/3000/readme", "")?
+        flick.sys.write_file("$root/notes/readme", "")?
+        assert newest_rex("$root/2116/Rex Server.app/Contents/MacOS/rex") == "$root/2147/Rex Server.app/Contents/MacOS/rex"
+        assert newest_rex("/usr/bin/rex") == "/usr/bin/rex"
+    }
+}

@@ -1,1 +1,19 @@
-Package { name: "flick.mac" }
+/// What flick needs from macOS beyond `ui`: where the panel goes, the clipboard, login items.
+/// Everything here can be called on Linux too, where it does nothing or fails with a clear error.
+Package {
+    name: "flick.mac"
+    caps: [.Fs, .Env, .Process, .Clock, .Stdio, .Random, .Scheduler]
+    deps: [
+        Dep { name: "flick.core" }
+        Dep { name: "flick.sys", caps: [.Fs, .Env, .Process, .Clock, .Stdio, .Random, .Scheduler], allow_ffi: true }
+    ]
+    ffi: Ffi {
+        symbols: ["fl_mac_*"]
+        macos: Link {
+            c_sources: ["shim.m"]
+            c_flags: ["-O2", "-std=gnu11", "-fobjc-arc", "-Wall", "-Wextra"]
+            frameworks: ["AppKit", "ApplicationServices", "ServiceManagement"]
+        }
+        linux: Link { c_sources: ["none.c"], c_flags: ["-O2", "-std=gnu11"] }
+    }
+}

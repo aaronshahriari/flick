@@ -9,6 +9,8 @@ Package {
         Dep { name: "flick.core" }
         Dep { name: "flick.sys", caps: [.Fs, .Env, .Process, .Clock, .Stdio, .Random, .Scheduler], allow_ffi: true }
         Dep { name: "flick.lua", caps: [.Fs, .Env, .Process, .Clock, .Stdio, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "flick.mac", caps: [.Fs, .Env, .Process, .Clock, .Stdio, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "flick.agent", allow_ffi: true }
         Dep { name: "ui", allow_ffi: true }
         Dep { name: "ui.tokens" }
         Dep { name: "image", source: .Blood }

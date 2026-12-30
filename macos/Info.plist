@@ -3,13 +3,13 @@
 <plist version="1.0">
 <dict>
   <key>CFBundleIdentifier</key>
-  <string>com.aaronshahriari.flick</string>
+  <string>com.aaronshahriari.flick-blood</string>
   <key>CFBundleName</key>
-  <string>Flick</string>
+  <string>Flick Blood</string>
   <key>CFBundleDisplayName</key>
-  <string>Flick</string>
+  <string>Flick Blood</string>
   <key>CFBundleExecutable</key>
-  <string>flick</string>
+  <string>flick-blood</string>
   <key>CFBundleIconFile</key>
   <string>Flick</string>
   <key>CFBundlePackageType</key>
@@ -21,7 +21,7 @@
   <key>CFBundleInfoDictionaryVersion</key>
   <string>6.0</string>
   <key>LSMinimumSystemVersion</key>
-  <string>13.0</string>
+  <string>15.0</string>
   <!-- A launcher: no Dock icon, no menu bar. -->
   <key>LSUIElement</key>
   <true/>

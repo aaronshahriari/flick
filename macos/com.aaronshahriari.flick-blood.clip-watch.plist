@@ -1,23 +1,23 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<!-- The clipboard watcher at login: `flick clip watch` records the clipboard
+<!-- The clipboard watcher at login: `flick-blood clip watch` records the clipboard
      into ~/.local/state/flick/clipboard-history.json. Registered by
-     `flick clip service on`. -->
+     `flick-blood clip service on`. -->
 <plist version="1.0">
 <dict>
   <key>Label</key>
-  <string>com.aaronshahriari.flick.clip-watch</string>
+  <string>com.aaronshahriari.flick-blood.clip-watch</string>
   <key>BundleProgram</key>
-  <string>Contents/MacOS/flick</string>
+  <string>Contents/MacOS/flick-blood</string>
   <key>ProgramArguments</key>
   <array>
-    <string>flick</string>
+    <string>flick-blood</string>
     <string>clip</string>
     <string>watch</string>
   </array>
   <key>AssociatedBundleIdentifiers</key>
   <array>
-    <string>com.aaronshahriari.flick</string>
+    <string>com.aaronshahriari.flick-blood</string>
   </array>
   <key>LimitLoadToSessionType</key>
   <string>Aqua</string>

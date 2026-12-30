@@ -1,0 +1,22 @@
+namespace flick.agent
+
+pub extern service Files { priv fn read(which: u32, mut out: [u8]) -> std.ffi.CSize = "fl_agent_file" }
+
+priv fn file(which: u32) -> Vec<u8> needs { Files } {
+    let out: Vec<u8> = Vec.filled(65536, 0)
+    out.truncate(Files.read(which, mut out).to_u64())
+    out
+}
+
+/// The hook for pi, which writes the agent's last reply where the watcher finds it.
+pub fn pi_hook() -> Vec<u8> needs { Files } { file(0) }
+
+/// The Rex script that waits for replies and opens the picker.
+pub fn watcher() -> Vec<u8> needs { Files } { file(1) }
+
+test "the files are whole" {
+    provide { Files } {
+        assert std.text.from_utf8_lossy(pi_hook()).trim().ends_with("}")
+        assert std.text.from_utf8_lossy(watcher()).starts_with("-- flick agent watcher.")
+    }
+}

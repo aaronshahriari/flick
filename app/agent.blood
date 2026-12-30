@@ -1,0 +1,233 @@
+/// `flick agent`: puts the hook and the watcher for the agent picker where they run. Flick itself
+/// never talks to Rex or reads an agent's transcript.
+namespace flick
+
+priv const AGENT_USAGE: str = """
+    ${flick.sys.NAME} agent: reply to coding agents running in Rex
+
+    USAGE:
+      ${flick.sys.NAME} agent install pi [--host HOST]    install the pi hook here, or on a Rex host
+      ${flick.sys.NAME} agent watch [HOST]                open flick when an agent on HOST finishes or needs
+                                                you (no HOST, or local: this machine's Rex server)
+      ${flick.sys.NAME} agent service [--remove] [HOST...]  run `watch` at login, one per host
+
+    In pi, alt-t (or /flick) turns flick on for that session. The hook then writes the agent's last
+    reply to ~/.cache/flick/agents/ on its own machine. The watcher runs where flick runs, copies that
+    file over with `rex cp`, and opens the agent picker. Load the picker in init.lua with
+    require("agent").setup(). Only pi has a hook so far.
+
+    rex is found through FLICK_REX, then REX_BIN_DIR (set inside Rex terminals), then PATH. `service`
+    saves the path it found, so run it from a Rex terminal if rex isn't on your PATH.
+    """
+
+
+pub fn agent_main(d: flick.sys.Dirs, args: Vec<str>) -> u8
+    needs { flick.mac.Mac, flick.agent.Files, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Threads, std.sys.Clock, std.sys.Stdio }
+{
+    let rest: Vec<str> = [args[i].clone() for i in 1..std.num.max(args.len(), 1)]
+    let cmd = args.get_cloned(0) ?? "help"
+    let r: Result<str, flick.sys.Error> = match cmd {
+        "install" => try agent_install(d, rest)
+        "watch" => try agent_watch(d, host_of(rest.get_cloned(0)))
+        "service" => try agent_service(d, rest)
+        "supervise" => { agent_supervise(d); .Ok("") }
+        "help" | "-h" | "--help" => .Ok(AGENT_USAGE)
+        _ => .Err(flick.sys.Error { msg: "unknown agent command \"$cmd\"\n\n$AGENT_USAGE" })
+    }
+    match r { .Ok(s) => if s.is_empty() { 0 } else { say(s) }, .Err(e) => complain(e.msg) }
+}
+
+/// "local", or nothing, is this machine's Rex server.
+priv fn host_of(h: Option<str>) -> Option<str> {
+    if h is .Some(s) && !s.is_empty() && s != "local" { .Some(s.clone()) } else { .None }
+}
+
+/// Login items start with a bare PATH, so `service` saves what this finds.
+priv fn find_rex() -> str needs { std.sys.Env, std.sys.Fs } fails { flick.sys.Error } {
+    if std.sys.Env.var_non_empty("FLICK_REX") is .Some(p) { return newest_rex(p) }
+    let dirs: Vec<str> = []
+    if std.sys.Env.var_non_empty("REX_BIN_DIR") is .Some(p) { dirs.push(p.clone()) }
+    for p in (std.sys.Env.var("PATH") ?? "").split(":") { if !p.is_empty() { dirs.push(p.clone()) } }
+    for dir in dirs {
+        let p = std.path.join(dir, "rex")
+        if flick.sys.exists(p) { return newest_rex(p) }
+    }
+    fail flick.sys.Error { msg: "can't find rex. Run this from a Rex terminal, or set FLICK_REX=/path/to/rex" }
+}
+
+/// Rex Server keeps every build in its own `Versions/<build>/`, and an old build's rex doesn't get
+/// the new server's events. For a path inside one build, the same file in the newest one that has it.
+pub fn newest_rex(p: str) -> str needs { std.sys.Fs } {
+    let .Some(at) = last_find(p, "/Versions/") else { return p.clone() }
+    let versions = p[0..at + 9].clone()
+    let build_end = p.find_from("/", at + 10) ?? p.len()
+    if build_end == p.len() { return p.clone() }
+    let rest = p[build_end..p.len()].clone()
+    let best: Option<u64> = .None
+    for n in flick.sys.list_dir(versions) {
+        let b: Option<u64> = try std.num.parse_u64(n)
+        if b is .Some(build) && build > (best ?? 0) && flick.sys.exists("$versions/$n$rest") { best = .Some(build) }
+    }
+    if best is .Some(b) { "$versions/$b$rest" } else { p.clone() }
+}
+
+priv fn last_find(s: str, what: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    let from: u64 = 0
+    while from < s.len() {
+        let hit: Option<u64> = try s.find_from(what, from)
+        let .Some(at) = hit else { break }
+        found = .Some(at)
+        from = at + 1
+    }
+    found
+}
+
+priv fn agent_install(d: flick.sys.Dirs, args: Vec<str>) -> str needs { flick.agent.Files, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { flick.sys.Error } {
+    let what = ""
+    let host: Option<str> = .None
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == "--host" || args[i] == "-S" {
+            i += 1
+            if i == args.len() { fail flick.sys.Error { msg: "--host needs a value" } }
+            host = host_of(.Some(args[i].clone()))
+        } else if what.is_empty() { what = args[i].clone() } else { fail flick.sys.Error { msg: "unexpected argument \"${args[i]}\"" } }
+        i += 1
+    }
+    match what {
+        "pi" => ()
+        "" => fail flick.sys.Error { msg: "usage: ${flick.sys.NAME} agent install pi [--host HOST]" }
+        _ => fail flick.sys.Error { msg: "no hook for \"$what\"; only pi so far" }
+    }
+    let rel = ".pi/agent/extensions/flick.ts"
+    let hook = flick.agent.pi_hook()
+    let after = "new pi sessions pick it up; running ones need /reload"
+    let .Some(h) = host else {
+        let path = std.path.join(d.home, rel)
+        flick.sys.write_file(path, hook)?
+        return "installed $path\n$after"
+    }
+    // The same tree in a scratch folder, merged into the host's home, so missing folders are made.
+    let tmp = std.path.join(d.tmp, "flick-agent-${std.sys.Clock.wall().ns}")
+    flick.sys.write_file(std.path.join(tmp, rel), hook)?
+    let r = try flick.sys.run(flick.sys.Cmd { argv: [find_rex()?, "-S", h.clone(), "cp", "-r", "$tmp/.pi", ":~/"] })
+    let _ = (try std.sys.Fs.remove_tree(tmp)).ok()
+    let out = r?
+    if out.code != 0 { fail flick.sys.Error { msg: "rex cp to $h failed: ${std.text.from_utf8_lossy(out.stderr).trim()}" } }
+    "installed $h:~/$rel\n$after"
+}
+
+/// Become `rex do` running the watcher, so a service manager sees rex itself, and starts it again
+/// when the host drops.
+priv fn agent_watch(d: flick.sys.Dirs, host: Option<str>) -> str needs { flick.agent.Files, std.sys.ProcSys, std.sys.Env, std.sys.Fs } fails { flick.sys.Error } {
+    let rex = find_rex()?
+    let script = std.path.join(d.cache, "${flick.sys.NAME}-agent-watch.lua")
+    flick.sys.write_file(script, flick.agent.watcher())?
+    let cache = std.path.join(d.cache, "agents")
+    flick.sys.mkdir(cache)?
+    let argv: Vec<str> = [rex.clone()]
+    if host is .Some(h) { argv.push("-S"); argv.push(h.clone()) }
+    for a in ["do", "--all", script, "cache=$cache", "flick=${d.exe}", "rex=$rex"] { argv.push(a.clone()) }
+    if host is .Some(h) { argv.push("host=$h") }
+    try { std.sys.exec_replace(rex, argv, std.sys.Env.snapshot())? } catch { std.os.Errno { code } => fail flick.sys.Error { msg: "can't run $rex: error $code" } }
+    ""
+}
+
+priv fn agent_service(d: flick.sys.Dirs, args: Vec<str>) -> str needs { flick.mac.Mac, std.sys.Env, std.sys.Fs, std.sys.Process } fails { flick.sys.Error } {
+    let remove = args.contains("--remove")
+    let hosts: Vec<str> = []
+    for a in args { if a != "--remove" { hosts.push(a.clone()) } }
+    if hosts.is_empty() { hosts.push("local") }
+    for h in hosts {
+        if h.is_empty() || h.starts_with("-") || h.contains("/") || h.contains(" ") || h.contains("@") { fail flick.sys.Error { msg: "\"$h\": use a `rex hosts` label or local" } }
+    }
+    if std.os.macos() { mac_watchers(d, hosts, remove)? } else { systemd_watchers(d, hosts, remove)? }
+}
+
+priv fn systemctl(args: Vec<str>) needs { std.sys.Process } fails { flick.sys.Error } {
+    let argv: Vec<str> = ["systemctl", "--user"]
+    for a in args { argv.push(a.clone()) }
+    let r = flick.sys.run(flick.sys.Cmd { argv })?
+    if r.code != 0 { fail flick.sys.Error { msg: "systemctl ${std.text.join(args, " ")}: ${std.text.from_utf8_lossy(r.stderr).trim()}" } }
+}
+
+priv fn systemd_watchers(d: flick.sys.Dirs, hosts: Vec<str>, remove: bool) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { flick.sys.Error } {
+    let name = "${flick.sys.NAME}-agent-watch"
+    let units: Vec<str> = ["$name@$h.service" for h in hosts]
+    let list = std.text.join(units, " ")
+    let act: Vec<str> = [if remove { "disable" } else { "enable" }, "--now"]
+    act.append_cloned(units)
+    if remove { systemctl(act)?; return "removed $list" }
+    let config = std.sys.Env.var_non_empty("XDG_CONFIG_HOME") ?? std.path.join(d.home, ".config")
+    let unit = "$config/systemd/user/$name@.service"
+    flick.sys.write_file(unit, """
+        # Written by `${flick.sys.NAME} agent service`. %i is a `rex hosts` label, or local.
+        [Unit]
+        Description=flick agent watcher (Rex host %i)
+        After=graphical-session.target
+
+        [Service]
+        Environment=FLICK_REX=${find_rex()?}
+        ExecStart=${d.exe} agent watch %i
+        # A host that drops, or isn't up yet, ends the watcher. Try again.
+        Restart=always
+        RestartSec=15
+
+        [Install]
+        WantedBy=graphical-session.target
+
+        """)?
+    systemctl(["daemon-reload"])?
+    systemctl(act)?
+    "$unit\nrunning $list"
+}
+
+// ---- macOS: one login item runs a watcher for every host in the list ----
+
+priv fn hosts_file(d: flick.sys.Dirs) -> str { std.path.join(d.cache, "${flick.sys.NAME}-agent-hosts") }
+
+/// Rex's path and the hosts.
+priv fn read_hosts(d: flick.sys.Dirs) -> (str, Vec<str>) needs { std.sys.Fs } {
+    let rex = ""
+    let hosts: Vec<str> = []
+    for l in std.text.from_utf8_lossy(flick.sys.read_file(hosts_file(d)) ?? []).lines() {
+        let s = l.trim()
+        if s.is_empty() || s.starts_with("#") { continue }
+        if s.starts_with("rex=") { rex = s[4..s.len()].clone() } else { hosts.push(s) }
+    }
+    (move rex, move hosts)
+}
+
+priv fn mac_watchers(d: flick.sys.Dirs, hosts: Vec<str>, remove: bool) -> str needs { flick.mac.Mac, std.sys.Env, std.sys.Fs, std.sys.Process } fails { flick.sys.Error } {
+    let (rex, list) = read_hosts(d)
+    if !remove { rex = find_rex()? }
+    for h in hosts {
+        list.retain { x => x != h }
+        if !remove { list.push(h.clone()) }
+    }
+    flick.sys.write_file(hosts_file(d), "# Written by `${flick.sys.NAME} agent service`: rex, then one Rex host a line.\nrex=$rex\n${std.text.join(list, "\n")}\n")?
+    let status = login_item("watcher", "agent-watch", if list.is_empty() { "off" } else { "on" })?
+    if list.is_empty() { status } else { "$status (${std.text.join(list, " ")})" }
+}
+
+/// The login item itself. Ends well when there are no hosts, and launchd leaves it alone.
+priv fn agent_supervise(d: flick.sys.Dirs) needs { std.sys.Fs, std.sys.Process, std.sys.Threads, std.sys.Clock, std.sys.Stdio } {
+    let (rex, hosts) = read_hosts(d)
+    let threads = Vec.new_linear<std.sys.Thread<()>>()
+    for h in hosts { start(mut threads, "watch", Watcher { host: h.clone(), rex: rex.clone(), dirs: d.clone() }, { move w => run_watcher(w) }) }
+    threads.drain_with { move t => std.sys.Thread.join(move t) }
+}
+
+priv struct Watcher { host: str, rex: str, dirs: flick.sys.Dirs }
+
+priv fn run_watcher(w: Watcher) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    while true {
+        let r = try flick.sys.run(flick.sys.Cmd { argv: [w.dirs.exe.clone(), "agent", "watch", w.host.clone()], env: [("FLICK_REX", w.rex.clone())] })
+        match r {
+            .Ok(o) => w.dirs.log("agent watch ${w.host}: ended with ${o.code} ${std.text.from_utf8_lossy(o.stderr).trim()}")
+            .Err(e) => w.dirs.log("agent watch ${w.host}: ${e.msg}")
+        }
+        std.sys.Clock.sleep(std.time.millis(15_000))
+    }
+}
