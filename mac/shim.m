@@ -61,6 +61,8 @@ void fl_mac_prepare_panel(void) {
         p.animationBehavior = NSWindowAnimationBehaviorNone;
         p.hasShadow = YES;
         p.movable = NO;
+        /* `ui` backs its windows with an opaque sheet. It would fill the corners and hide the blur. */
+        for (NSView *v in p.contentView.subviews) if (v.class == NSView.class) v.hidden = YES;
     }
 }
 
@@ -75,7 +77,9 @@ void fl_mac_place(double x, double y, double w, double h) {
 void fl_mac_reveal(void) {
     @autoreleasepool {
         NSPanel *p = panel();
-        if (p.alphaValue < 1) p.alphaValue = 1;
+        if (p.alphaValue == 1) return;
+        p.alphaValue = 1;
+        [p invalidateShadow];
     }
 }
 
