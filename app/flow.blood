@@ -13,6 +13,7 @@ pub const BOLD_ITALIC: u8 = 20
 pub const MONO: u8 = 21
 pub const MONO_BOLD: u8 = 22
 
+@derive(Copy)
 pub struct Quad {
     pub x: f32
     pub y: f32

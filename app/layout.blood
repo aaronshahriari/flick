@@ -267,6 +267,7 @@ priv fn input_layer(l: Launcher, spec: flick.core.PickerSpec, x: f32, w: f32) ->
 priv fn opaque(c: flick.core.Rgba) -> flick.core.Rgba { flick.core.Rgba { a: 255, ..c } }
 
 /// The character cell the cursor is on.
+@derive(Copy)
 priv struct Caret { x: f32, y: f32, w: f32, h: f32 }
 
 priv fn draw_caret(mut l: Layer, c: Caret, t: flick.core.Theme) {

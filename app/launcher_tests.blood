@@ -1,0 +1,235 @@
+namespace flick
+
+priv fn an_item(source: u32, index: u32, title: str) -> flick.core.Item {
+    flick.core.Item { ref: flick.core.ItemRef { source, version: 1, index }, title: title.clone(), haystack: title.clone(), title_bytes: title.len() }
+}
+
+priv fn a_config() -> flick.core.Config {
+    let web = flick.core.PickerSpec {
+        name: "web", prompt: "web", has_query_fn: true, has_preview: true
+        sources: [flick.core.SourceSpec { name: "marks" }, flick.core.SourceSpec { name: "history", prefix: .Some("h:"), refresh: .Never }]
+        actions: [flick.core.ActionSpec { key: "enter" }, flick.core.ActionSpec { key: "ctrl-o" }]
+    }
+    let chat = flick.core.PickerSpec { name: "chat", prompt: "chat", has_preview: true, has_header: true, input: flick.core.InputCfg { mode: .Compose } }
+    flick.core.Config { keys: flick.core.default_keys(), pickers: [web, chat] }
+}
+
+/// The Lua requests queued since last time, as short text. Drops the other effects.
+priv fn asked(mut l: Launcher) -> str {
+    let out: Vec<str> = []
+    for e in l.effects {
+        if e is .Lua(r) {
+            out.push(match r {
+                .Load => "load"
+                .Source { source, .. } => "source $source"
+                .Query { query, .. } => "query $query"
+                .Action { key, query, .. } => "action $key $query"
+                .Preview { item, .. } => if item is .Some(i) { "preview ${i.index}" } else { "pane" }
+                .Header { .. } => "header"
+            })
+        }
+    }
+    l.effects.clear()
+    std.text.join(out, ", ")
+}
+
+priv fn opened(name: str) -> Launcher {
+    let l = Launcher.new()
+    l.reply(.Load { result: .Ok(a_config()) }, 0)
+    l.effects.clear()
+    let _ = l.open(name, .None, 0)
+    l
+}
+
+priv fn give(mut l: Launcher, source: u64, titles: Vec<str>) {
+    let items: Vec<flick.core.Item> = []
+    for i in 0..titles.len() { items.push(an_item(source.to_u32(), i.to_u32(), titles[i])) }
+    l.reply(.Source { picker: "web", source, session: l.session, result: .Ok(move items) }, 0)
+}
+
+test "opening before the config loads waits for it" {
+    let l = Launcher.new()
+    assert l.open("web", .Some("q"), 0) == "ok (config still loading)" && !l.visible
+    l.reply(.Load { result: .Ok(a_config()) }, 0)
+    assert l.visible && l.edit.text == "q"
+    assert l.command(.List, 0) == "web chat"
+    assert l.command(.Open { picker: "nope", query: .None }, 0) == "err no picker named \"nope\""
+    assert l.command(.Toggle { picker: "web" }, 0) == "ok" && !l.visible
+}
+
+test "sources: a prefix loads its own, and cached rows show at once" {
+    let l = opened("web")
+    assert asked(mut l) == "source 0, query "
+    give(mut l, 0, ["gamma", "beta"])
+    assert l.rows.len() == 2 && l.total == 2 && !l.loading()
+    let _ = asked(mut l)
+    for c in ["h", ":", "x"] { l.key(c, c, 0) }
+    assert asked(mut l) == "query h, source 1, query h:, query h:x"
+    assert l.rows.is_empty()
+    give(mut l, 1, ["xylo", "nope"])
+    assert l.rows.len() == 1
+
+    // Again: rows are there before Lua answers. `.Never` isn't loaded twice, `.OnOpen` is.
+    l.hide()
+    let _ = asked(mut l)
+    let _ = l.open("web", .Some("h:"), 0)
+    assert l.rows.len() == 2 && asked(mut l) == "preview 0, query h:"
+    let _ = l.open("web", .None, 0)
+    assert l.rows.len() == 2 && l.loading()
+}
+
+test "stale replies are dropped" {
+    let l = opened("web")
+    let (session, seq) = (l.session, l.query_seq)
+    l.key("a", "a", 0)
+    let rows = flick.core.QueryResult { items: [an_item(flick.core.DYNAMIC, 0, "late")] }
+    l.reply(.Query { picker: "web", session, seq, result: .Ok(rows.clone()) }, 0)
+    assert l.rows.is_empty()
+    l.reply(.Query { picker: "web", session, seq: l.query_seq, result: .Ok(rows.clone()) }, 0)
+    assert l.rows.len() == 1
+    let _ = l.open("web", .None, 0)
+    l.reply(.Action { picker: "web", session, result: .Ok(flick.core.Outcome {}) }, 0)
+    assert l.visible
+    l.reply(.Action { picker: "web", session: l.session, result: .Err("boom") }, 0)
+    assert l.visible && l.error == .Some("boom")
+    l.reply(.Action { picker: "web", session: l.session, result: .Ok(flick.core.Outcome {}) }, 0)
+    assert !l.visible
+}
+
+test "keys: picker, action, global, editing, then typing" {
+    let l = opened("web")
+    give(mut l, 0, ["one", "two", "three"])
+    let _ = asked(mut l)
+    l.key("up", "", 0)
+    assert l.selected == 2 && asked(mut l) == "preview 2"
+    l.key("down", "", 0)
+    assert l.selected == 0
+    l.key("ctrl-o", "", 0)
+    assert asked(mut l).contains("action ctrl-o")
+    l.key("t", "t", 0)
+    assert l.rows.len() == 2 && l.edit.text == "t"
+    l.key("backspace", "", 0)
+    assert l.edit.text.is_empty()
+    l.key("ctrl-z", "", 0)
+    assert l.edit.text.is_empty()
+    l.key("ctrl-v", "", 0)
+    assert l.effects[l.effects.len() - 1] is .Paste
+    l.paste("a\nb", 0)
+    assert l.edit.text == "a b"
+    l.key("escape", "", 0)
+    assert !l.visible && l.edit.text.is_empty()
+}
+
+test "compose: typing stays here, enter sends once, and a draft survives a second open" {
+    let l = opened("chat")
+    assert asked(mut l) == "pane, header"
+    l.key("enter", "", 0)
+    assert asked(mut l) == ""
+    for c in ["h", "i"] { l.key(c, c, 0) }
+    l.key("shift-enter", "", 0)
+    l.key("up", "", 0)
+    assert l.edit.text == "hi\n" && l.edit.cursor == 0 && asked(mut l) == ""
+    let _ = l.open("chat", .Some("other"), 0)
+    assert l.edit.text == "hi\n" && l.arg is .None
+    l.key("enter", "", 0)
+    l.key("enter", "", 0)
+    assert asked(mut l) == "action enter hi\n"
+    // `ctx:refresh()` and an emptied box: new pane content opens at its end.
+    l.reply(.Action { picker: "chat", session: l.session, result: .Ok(flick.core.Outcome { keep_open: true, refresh: true, set_query: .Some("") }) }, 0)
+    assert l.visible && l.edit.text.is_empty()
+    l.reply(.Preview { picker: "chat", item: .None, session: l.session, result: .Ok(.Some(flick.core.Preview { text: .Some("new") })) }, 0)
+    assert l.pane_to_end
+}
+
+test "a config error keeps the launcher as it was" {
+    let l = opened("web")
+    l.reply(.Load { result: .Err("line 3: oops") }, 0)
+    assert l.error == .Some("config error: line 3: oops") && l.config is .Some(_)
+}
+
+// ---- layout ----
+
+/// Every character is half its size wide.
+priv layer Fixed: Measure { fn width(text: view str, size: f32, _face: u8) -> f32 { let n: f32 = 0.0; for _ in text.chars() { n += size / 2.0 }; n } }
+
+priv fn words(text: str, lines: Vec<Line>) -> str {
+    std.text.join([text[l.start..l.end].clone() for l in lines], "|")
+}
+
+test "wrapping: at spaces, inside long words, at newlines, across styles" {
+    provide { Fixed } {
+        assert words("aa bb cc", wrap("aa bb cc", [], false, 2.0, 5.0)) == "aa bb |cc"
+        assert words("abcdefgh", wrap("abcdefgh", [], false, 2.0, 3.0)) == "abc|def|gh"
+        assert words("a\n\nb", wrap("a\n\nb", [], false, 2.0, 9.0)) == "a||b"
+        assert words("éééé", wrap("éééé", [], false, 2.0, 2.0)) == "éé|éé"
+        assert words("", wrap("", [], false, 2.0, 9.0)) == ""
+        assert wrap("a", [], false, 2.0, 0.1).len() == 1
+        let runs: Vec<flick.core.Run> = [flick.core.Run { len: 2 }, flick.core.Run { len: 2, bold: true }, flick.core.Run { len: 3, code: true }]
+        let l = wrap("ab cd e", runs, false, 2.0, 99.0)
+        assert l.len() == 1 && l[0].pieces.len() == 3 && l[0].pieces[1].face == BOLD && l[0].pieces[2].code && l[0].pieces[2].x == 4.0
+        assert x_of("ab cd e", l[0], 5, 2.0) == 5.0
+    }
+}
+
+test "layout: the panel fits max_rows, only visible rows are built, and scrolling follows the selection" {
+    provide { Fixed } {
+        let l = opened("web")
+        let titles: Vec<str> = ["row $i" for i in 0..1000]
+        give(mut l, 0, titles)
+        let .Some(spec) = l.picker else { assert false; return }
+        spec.window.max_rows = .Some(5)
+        spec.footer = false
+        l.picker = .Some(spec.clone())
+        // Border, input, divider, padding, rows: 3 + 54 + 12 + 5 * 44.
+        assert panel_height(spec) == 289.0
+        let pane = Pane {}
+        let f = lay_out(mut l, mut pane, 600.0, 289.0)
+        assert f.list.h == 232.0 && row_at(l, f, 100.0, f.list.y + 10.0) == .Some(0) && row_at(l, f, 100.0, 5.0) is .None
+        let rows: u64 = 0
+        for layer in f.layers { for t in layer.texts { if t.text.starts_with("row ") { rows += 1 } } }
+        assert rows <= 6
+
+        l.select(999)
+        let g = lay_out(mut l, mut pane, 600.0, 289.0)
+        assert l.list_y == 995.0 * 44.0 && row_at(l, g, 100.0, g.list.y + g.list.h - 10.0) == .Some(999)
+        l.select(998)
+        let _ = lay_out(mut l, mut pane, 600.0, 289.0)
+        assert l.list_y == 995.0 * 44.0
+        l.list_y = -500.0
+        let _ = lay_out(mut l, mut pane, 600.0, 289.0)
+        assert l.list_y == 0.0
+    }
+}
+
+test "layout: a compose box grows to max_lines, then keeps the caret in view" {
+    provide { Fixed } {
+        let l = opened("chat")
+        let pane = Pane {}
+        let one = lay_out(mut l, mut pane, 600.0, 500.0).pane.h
+        for _ in 0..3 { l.key("shift-enter", "", 0) }
+        let four = lay_out(mut l, mut pane, 600.0, 500.0).pane.h
+        assert one - four == 63.0 && l.compose_y == 0.0
+        for _ in 0..20 { l.key("shift-enter", "", 0) }
+        let _ = lay_out(mut l, mut pane, 600.0, 500.0)
+        assert l.compose_y == 18.0 * 21.0
+        for _ in 0..23 { l.key("up", "", 0) }
+        let _ = lay_out(mut l, mut pane, 600.0, 500.0)
+        assert l.compose_y == 0.0
+    }
+}
+
+test "colours are blended the way themes expect" {
+    let t = solid(flick.core.Theme { background: flick.core.Rgba { r: 20, g: 20, b: 20 }, selection: flick.core.Rgba { r: 255, g: 255, b: 255, a: 20 } })
+    assert t.selection == flick.core.Rgba { r: 38, g: 38, b: 38 }
+    // On a see-through panel they stay as they are.
+    assert solid(flick.core.Theme { selection: flick.core.Rgba { r: 255, g: 255, b: 255, a: 20 } }).selection.a == 20
+}
+
+test "key names" {
+    let ev = ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 1, a: 110, b: 0, t_ns: 0 }
+    if !std.os.macos() { assert key_of(ev) == .Some(("ctrl-n", "")) }
+    assert key_of(ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 2, a: 13, ..ev }) == .Some(("shift-enter", ""))
+    assert key_of(ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 0, a: 32, ..ev }) == .Some(("space", " "))
+    assert key_of(ui.engine.HostEvent { kind: ui.engine.EV_TEXT, mods: 2, a: 0, b: 63, ..ev }) == .Some(("?", "?"))
+    assert key_of(ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 0, a: 0xF72D, ..ev }) == .Some(("pagedown", ""))
+}

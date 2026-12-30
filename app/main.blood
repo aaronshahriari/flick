@@ -28,6 +28,8 @@ pub fn main() -> u8 {
         match first {
             "daemon" | "run" => { flick.sys.fix_path(dirs); daemon(dirs) }
             "help" | "-h" | "--help" => say(USAGE)
+            // Not ported yet. The Rust version's `flick agent` keeps working beside this one.
+            "agent" | "clip" | "service" => complain("`$first` isn't in the Blood version yet")
             _ => finish(try send_or_start(dirs, args))
         }
     }

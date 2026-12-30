@@ -6,6 +6,7 @@ namespace flick
 @derive(Copy, Eq)
 pub enum NoMsg { Never }
 
+@derive(Copy)
 pub struct Uploaded { pub id: ui.ImageId, pub w: f32, pub h: f32 }
 
 /// What `draw` reads.

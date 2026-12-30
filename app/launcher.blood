@@ -306,6 +306,7 @@ pub fn Launcher.loading(l: Launcher) -> bool {
     false
 }
 
+@derive(Copy)
 priv struct Scored { score: i64, source: u32, index: u32 }
 
 priv fn Launcher.refilter(mut l: Launcher) {
@@ -426,7 +427,7 @@ pub fn Launcher.reply(mut l: Launcher, move r: flick.lua.Reply, now: u64) {
         .Query { session, seq, result, .. } => {
             if l.session != session || l.query_seq != seq || !l.visible { return }
             match move result {
-                .Ok(r) => l.dynamic = move r
+                .Ok(found) => l.dynamic = move found
                 .Err(e) => l.error = .Some("query: $e")
             }
             l.refilter()
