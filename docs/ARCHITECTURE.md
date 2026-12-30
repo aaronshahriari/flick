@@ -8,7 +8,7 @@ same Lua API, same CLI. The Rust source is the spec: when in doubt, do what it d
 
 Linux and macOS (Apple Silicon, 15 or later) work: the pickers, config, command line, `agent` and `clip`. Not done:
 
-- Linux packages: CI only builds the Mac app. `install.sh` and the README still describe the Rust version.
+- Linux packages: CI and `install.sh` only do the Mac app. Most of the README still describes the Rust version.
 - SVG icons, and colour emoji on Linux (they're drawn in the text's colour).
 - Memory on Linux: about 83 MB against the Rust version's 72 MB (PSS, hidden).
 

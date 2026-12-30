@@ -1,16 +1,16 @@
 # Build "Flick Blood.app" for Apple Silicon: test it, use it on screen, sign it with the Developer ID,
-# notarize it. The result is an artifact of the run (Actions, macos, the run, Artifacts); nothing is
-# published.
+# notarize it, then install it beside the released Rust version. The app is an artifact of the run, which
+# install.sh fetches; nothing is published.
 name: macos
 
 on:
   push:
     branches: [blood]
     paths-ignore: ["docs/**", "**.md"]
-  workflow_dispatch:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: macos
@@ -108,3 +108,14 @@ jobs:
         with:
           name: Flick-Blood-arm64
           path: dist/Flick-Blood-arm64.zip*
+
+  install:
+    needs: app
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - run: scripts/test-install.sh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FLICK_RUN: ${{ github.run_id }}

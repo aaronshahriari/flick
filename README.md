@@ -15,6 +15,19 @@
 
 ---
 
+> [!NOTE]
+> This is the `blood` branch: flick rewritten in [Blood](https://github.com/anomalyco/blood). It installs beside the
+> released Rust version, as its own app (**Flick Blood**) and command (`flick-blood`). It needs a Mac with Apple Silicon,
+> macOS 15 or later, and [`gh`](https://cli.github.com) signed in to GitHub:
+>
+> ```sh
+> curl -fsSL https://github.com/aaronshahriari/flick/raw/blood/install.sh | sh -s -- --service
+> ```
+>
+> `--uninstall` removes it and leaves the Rust version and your config alone. The rest of this page describes the Rust
+> version: the config and Lua are the same, and commands start with `flick-blood`. See
+> [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for what's different.
+
 flick is a popup you open with a key. What's in it is up to a few lines of Lua: your browser's bookmarks and history, your clipboard, a reply box for a coding agent, or anything you write yourself.
 
 **What comes with it**
