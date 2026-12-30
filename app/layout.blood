@@ -38,12 +38,24 @@ priv fn Layer.text(mut l: Layer, x: f32, y: f32, w: f32, h: f32, text: view str,
     if w > 1.0 && !text.is_empty() { l.texts.push(Text { x, y, w, h, text: text.to_owned(), size, face, color }) }
 }
 
-/// `c` as it looks on an opaque `under`. Themes are written for blending in sRGB, and the GPU
-/// blends in linear light, where a faint white comes out much too bright.
+/// Themes are written for blending in sRGB, but the GPU blends in linear light, where a faint
+/// white comes out much too bright. On an opaque `under` this is the blended colour itself. On a
+/// see-through one it's `c`, with the alpha that looks right over `under`.
 priv fn on(c: flick.core.Rgba, under: flick.core.Rgba) -> flick.core.Rgba {
-    if under.a != 255 || c.a == 255 || c.a == 0 { return c }
+    if c.a == 255 || c.a == 0 { return c }
     let a = c.a.to_u32()
-    flick.core.Rgba { r: mix(c.r, under.r, a), g: mix(c.g, under.g, a), b: mix(c.b, under.b, a) }
+    let looks = flick.core.Rgba { r: mix(c.r, under.r, a), g: mix(c.g, under.g, a), b: mix(c.b, under.b, a) }
+    if under.a == 255 { return looks }
+    let (from, to) = (light(under), light(c))
+    if std.f32.abs(to - from) < 0.001 { return c }
+    let part = std.num.clamp((light(looks) - from) / (to - from), 0.0, 1.0)
+    flick.core.Rgba { a: (part * 255.0 + 0.5).to_u8(), ..c }
+}
+
+/// How much light a colour gives off.
+priv fn light(c: flick.core.Rgba) -> f32 {
+    let l = ui.Color.srgb(c.r, c.g, c.b, 1.0)
+    l.r + l.g + l.b
 }
 
 priv fn mix(over: u8, under: u8, a: u32) -> u8 { ((over.to_u32() * a + under.to_u32() * (255 - a) + 127) / 255).to_u8() }

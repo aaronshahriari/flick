@@ -221,8 +221,9 @@ test "layout: a compose box grows to max_lines, then keeps the caret in view" {
 test "colours are blended the way themes expect" {
     let t = solid(flick.core.Theme { background: flick.core.Rgba { r: 20, g: 20, b: 20 }, selection: flick.core.Rgba { r: 255, g: 255, b: 255, a: 20 } })
     assert t.selection == flick.core.Rgba { r: 38, g: 38, b: 38 }
-    // On a see-through panel they stay as they are.
-    assert solid(flick.core.Theme { selection: flick.core.Rgba { r: 255, g: 255, b: 255, a: 20 } }).selection.a == 20
+    // On a see-through panel the colour stays, with less of it.
+    let clear = solid(flick.core.Theme { background: flick.core.Rgba { r: 20, g: 20, b: 20, a: 200 }, selection: flick.core.Rgba { r: 255, g: 255, b: 255, a: 20 } })
+    assert clear.selection.r == 255 && clear.selection.a == 3
 }
 
 test "key names" {

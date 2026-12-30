@@ -1,0 +1,136 @@
+Characters that neither the text's font nor DejaVu/Noto Sans has come from a font Fontconfig finds for them,
+one more font per piece of text. Without this CJK, emoji and many symbols are boxes. Applies after font-names.
+
+--- a/pkg/ui/linux/text_linux.c
++++ b/pkg/ui/linux/text_linux.c
+@@ -11,6 +11,7 @@
+ UI_LINUX_DEP_LIB("harfbuzz");
+ UI_LINUX_DEP_LIB("fontconfig");
+ UI_LINUX_DEP_LIB("freetype");
++#include <pthread.h>
+ #include <math.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -182,6 +183,71 @@
+     return ok;
+ }
+ 
++// Fonts for characters that neither a run's face nor the usual fallback has, found through
++// Fontconfig as they turn up. Shared with ui_text_measure, so text is as wide as it's measured.
++#define EXTRA_FACES 12u
++#define ABSENT_CAP  64u
++static struct { char path[PATH_CAP]; int index; FcCharSet *has; } g_extra[EXTRA_FACES];
++static uint32_t g_extra_n, g_absent[ABSENT_CAP], g_absent_n;
++static pthread_mutex_t g_extra_mu = PTHREAD_MUTEX_INITIALIZER;
++
++// 1 + the index in g_extra of a font with 'cp', or 0. Entries never change once made.
++static uint32_t extra_face(uint32_t cp) {
++    for (uint32_t i = 0; i < g_extra_n; i++) if (FcCharSetHasChar(g_extra[i].has, cp)) return i + 1u;
++    for (uint32_t i = 0; i < ABSENT_CAP; i++) if (g_absent[i] == cp) return 0u;
++    uint32_t found = 0u;
++    FcPattern *pat = g_extra_n < EXTRA_FACES ? FcPatternCreate() : NULL;
++    FcCharSet *want = pat ? FcCharSetCreate() : NULL;
++    if (want) {
++        FcCharSetAddChar(want, cp);
++        FcPatternAddString(pat, FC_FAMILY, (const FcChar8 *)"sans-serif");
++        FcPatternAddCharSet(pat, FC_CHARSET, want);
++        FcPatternAddBool(pat, FC_SCALABLE, FcTrue);
++        FcPatternAddBool(pat, FC_COLOR, FcFalse);
++        FcPatternAddInteger(pat, FC_WEIGHT, FC_WEIGHT_REGULAR);
++        FcConfigSubstitute(NULL, pat, FcMatchPattern);
++        FcDefaultSubstitute(pat);
++        FcResult res = FcResultNoMatch;
++        FcFontSet *all = FcFontSort(NULL, pat, FcFalse, NULL, &res);
++        for (int i = 0; all && i < all->nfont && !found; i++) {
++            FcCharSet *has = NULL;
++            FcChar8 *file = NULL;
++            FcBool color = FcFalse;
++            FcPatternGetBool(all->fonts[i], FC_COLOR, 0, &color);
++            if (color || FcPatternGetCharSet(all->fonts[i], FC_CHARSET, 0, &has) != FcResultMatch || !FcCharSetHasChar(has, cp) ||
++                FcPatternGetString(all->fonts[i], FC_FILE, 0, &file) != FcResultMatch || strlen((const char *)file) >= PATH_CAP) continue;
++            int index = 0;
++            if (FcPatternGetInteger(all->fonts[i], FC_INDEX, 0, &index) != FcResultMatch) index = 0;
++            strcpy(g_extra[g_extra_n].path, (const char *)file);
++            g_extra[g_extra_n].index = index;
++            g_extra[g_extra_n].has = FcCharSetCopy(has);
++            found = ++g_extra_n;
++        }
++        if (all) FcFontSetDestroy(all);
++        FcCharSetDestroy(want);
++    }
++    if (pat) FcPatternDestroy(pat);
++    if (!found) g_absent[g_absent_n++ % ABSENT_CAP] = cp;
++    return found;
++}
++
++// For the first character of the text that neither face has: 1 + its extra face, and its file.
++uint32_t ui_text_run_extra(void *face, void *fallback, const uint8_t *s, uint32_t len, const char **path, int *index) {
++    uint32_t found = 0u;
++    for (uint32_t i = 0; i < len && !found; i++) {
++        if (s[i] < 0xC0u) continue;
++        uint32_t cp = ui_utf8_scalar_at(s, len, i);
++        // Marks that change or join their neighbours draw nothing themselves.
++        if ((cp >= 0x200Bu && cp <= 0x200Fu) || (cp >= 0xFE00u && cp <= 0xFE0Fu) || cp == 0xFFFDu) continue;
++        if ((face && FT_Get_Char_Index(face, cp)) || (fallback && FT_Get_Char_Index(fallback, cp))) continue;
++        pthread_mutex_lock(&g_extra_mu);
++        found = extra_face(cp);
++        pthread_mutex_unlock(&g_extra_mu);
++    }
++    if (found) { *path = g_extra[found - 1u].path; *index = g_extra[found - 1u].index; }
++    return found;
++}
++
+ static void forget_glyphs(UiText *t) {
+     memset(t->glyphs, 0, sizeof(t->glyphs));
+     memset(t->atlas, 0, (size_t)UI_ATLAS_DIM * UI_ATLAS_DIM);
+@@ -295,7 +361,12 @@
+     // A zero size is the invalid/non-positive sentinel: draw nothing, never clamp up to 6 pt.
+     if (!t || size_milli == 0u) return NULL;
+     const FaceFile *ff;
+-    if (slot == FALLBACK_SLOT) {
++    FaceFile extra;
++    if (slot > FALLBACK_SLOT) {
++        extra = (FaceFile){ .index = g_extra[slot - FALLBACK_SLOT - 1u].index, .set = true };
++        strcpy(extra.path, g_extra[slot - FALLBACK_SLOT - 1u].path);
++        ff = &extra;
++    } else if (slot == FALLBACK_SLOT) {
+         ff = &t->fallback;
+     } else {
+         if (slot >= UI_FACE_SLOTS || !t->faces[slot].set) slot = 0;
+@@ -772,6 +843,10 @@
+         if (fb && !fb->used) fb = get_font(t, FALLBACK_SLOT, tr->size_milli);
+         if (fb == f) fb = NULL;
+         const uint8_t *s = text_bytes + tr->byte_off;
++        const char *extra_path = NULL;
++        int extra_index = 0;
++        uint32_t extra = ui_text_run_extra(f->ft, fb ? fb->ft : NULL, s, tr->byte_len, &extra_path, &extra_index);
++        if (extra) fb = get_font(t, FALLBACK_SLOT + extra, tr->size_milli);
+         em.zoom = ui_run_scale(tr);
+         em.zoom_y = ui_run_scale_y(tr, em.zoom);
+         TextRun natural;
+--- a/pkg/ui/linux/wgpu_linux.c
++++ b/pkg/ui/linux/wgpu_linux.c
+@@ -2441,6 +2441,9 @@
+     return slot;
+ }
+ 
++// In text_linux.c.
++uint32_t ui_text_run_extra(void *face, void *fallback, const uint8_t *s, uint32_t len, const char **path, int *index);
++
+ static const MeasureRegFace *ui_measure_find_reg_locked(const UiText *t, uint8_t face) {
+     for (uint32_t i = 0u; i < MEASURE_REG_CAP; i++) {
+         if (g_measure.reg_faces[i].used &&
+@@ -2596,6 +2599,13 @@
+         fb = NULL;
+     }
+     if (fb == f) fb = NULL;
++    MeasureFaceFile extra = { .set = true };
++    const char *extra_path = NULL;
++    if (ui_text_run_extra(f->ft, fb ? fb->ft : NULL, text, (uint32_t)text_len, &extra_path, &extra.face_ix)) {
++        snprintf(extra.path, sizeof(extra.path), "%s", extra_path);
++        extra.path_hash = ui_measure_fnv1a((const uint8_t *)extra.path, strlen(extra.path));
++        fb = ui_measure_get_sized_locked(&extra, px_q4);
++    }
+ 
+     hb_buffer_clear_contents(g_measure.buf);
+     hb_buffer_add_utf8(g_measure.buf, (const char *)text, (int)text_len, 0, (int)text_len);

@@ -4,6 +4,15 @@ A rewrite of flick (the Rust version is on `master`) in [Blood](https://github.c
 same Lua API, same CLI. The Rust source is the spec: when in doubt, do what it did. Read it with
 `git show master:src/ui.rs` and so on.
 
+## Status
+
+Linux works: every picker feature, the config, `open`, `toggle`, `hide`, `reload`, `list` and `quit`. Not ported yet:
+
+- macOS: `mac/` (panel placement, hotkeys, clipboard history, login items), the build and signing.
+- `flick agent`, `flick clip` and `flick service`. The Rust version's keep working beside this one.
+- SVG icons, and colour emoji (they're drawn in the text's colour).
+- Memory: about 83 MB against the Rust version's 72 MB (PSS, hidden).
+
 ## Packages
 
 | Folder | Package | What | May use |
@@ -21,10 +30,14 @@ same Lua API, same CLI. The Rust source is the spec: when in doubt, do what it d
 - **Lua**: one thread, one VM. Takes `flick.lua.Request`s from a channel in order.
 - **IPC**: one listener; each connection hands a command to the UI and waits for its one-line reply.
 - **Watch**: polls the config folder's mtimes twice a second.
+- **Images**: decodes and scales icons and previews.
 - **Hyprland** (Linux): re-applies layer rules after `configreloaded`.
 
-Every other thread talks to the UI the same way: push onto `Channel<Event>`, then write one byte to a wake fd the
-window watches (`Window.watch_fd`). The UI drains the channel, then draws.
+Every other thread talks to the UI the same way (`Outbox` in `app/daemon.blood`): push onto `Channel<Event>`, then write
+one byte to a socket the window watches (`Window.watch_fd`). The UI drains the channel, then draws.
+
+`app/launcher.blood` is the state and every decision, `app/layout.blood` turns it into rectangles and text, and
+`app/window.blood` draws those. The first two need no window, so that's where the tests are.
 
 ## Window
 
@@ -63,6 +76,8 @@ and state folders are shared. All of it comes from `flick.sys.NAME`.
 
 ## Testing on Linux without touching the desktop
 
-`scripts/nested.sh start` runs a headless sway of its own; use its `WAYLAND_DISPLAY` with `wtype` and `grim`. **Never**
+`scripts/nested.sh start` runs a headless sway of its own, and `scripts/try.sh HOME_DIR ARGS...` runs flick-blood in it;
+use its `WAYLAND_DISPLAY` with `wtype` and `grim`. Keep a `wtype -s 86400000 a` running: without a keyboard, sway takes
+focus away and the panel closes. **Never**
 stop, restart or replace the installed `flick`, its services, or files in `~/.config/flick`, `~/.local/bin`,
 `~/.cache/flick` or `~/.local/state`. Tests set `HOME` (and `XDG_*`) to a temp folder.
