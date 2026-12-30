@@ -9,16 +9,19 @@
 #   --from ZIP    use a downloaded Flick-Blood-arm64.zip instead of fetching the newest build
 #   --uninstall   remove it. Your config stays.
 #
-# Installs "/Applications/Flick Blood.app" and ~/.local/bin/flick-blood. The two versions have their
-# own app, command, login items, socket and log. They share ~/.config/flick and the clipboard history.
+# Installs "/Applications/Flick Blood.app" (or in ~/Applications, when you can't write there) and
+# ~/.local/bin/flick-blood. The two versions have their own app, command, login items, socket and log.
+# They share ~/.config/flick and the clipboard history.
 #
-# Builds come from GitHub Actions, which only hands them to signed-in users: this needs `gh auth
-# login`, or a build you downloaded in the browser (--from).
+# The app is the newest build that passed every test, from
+# https://github.com/aaronshahriari/flick/releases/tag/blood-latest. No sign-in needed.
 set -eu
 
 repo=aaronshahriari/flick
 team=DLL8574CCP
-app="/Applications/Flick Blood.app"
+apps=/Applications
+[ -w "$apps" ] || apps="$HOME/Applications"
+app="$apps/Flick Blood.app"
 exe="$app/Contents/MacOS/flick-blood"
 link="$HOME/.local/bin/flick-blood"
 service=0 clipboard=0 uninstall=0 from=
@@ -61,17 +64,15 @@ trap 'rm -rf "$tmp"' EXIT
 if [ -n "$from" ]; then
   [ -f "$from" ] || die "no file $from"
   ditto -x -k "$from" "$tmp"
+elif [ -n "${FLICK_RUN:-}" ]; then
+  # CI: a build that isn't released yet.
+  gh run download "$FLICK_RUN" --repo "$repo" --name Flick-Blood-arm64 --dir "$tmp" || die "can't download the build from run $FLICK_RUN"
 else
-  command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1 ||
-    die "sign in with \`gh auth login\` first, or download Flick-Blood-arm64 from the newest green run at
-  https://github.com/$repo/actions/workflows/macos.yml?query=branch%3Ablood+is%3Asuccess
-  and pass it with --from"
-  run=${FLICK_RUN:-$(gh run list --repo "$repo" --workflow macos.yml --branch blood --status success --limit 1 --json databaseId --jq '.[0].databaseId')}
-  [ -n "$run" ] || die "there's no finished build"
-  gh run download "$run" --repo "$repo" --name Flick-Blood-arm64 --dir "$tmp" || die "can't download the build from run $run"
-  say build "https://github.com/$repo/actions/runs/$run"
+  for f in Flick-Blood-arm64.zip Flick-Blood-arm64.zip.sha256; do
+    curl -fsSL -o "$tmp/$f" "https://github.com/$repo/releases/download/blood-latest/$f" || die "can't download $f"
+  done
 fi
-# What the browser downloads is a zip with the app's zip and its checksum in it.
+# With a build from GitHub Actions, --from gets a zip with this zip and its checksum in it.
 if [ -f "$tmp/Flick-Blood-arm64.zip" ]; then
   (cd "$tmp" && shasum -a 256 -c Flick-Blood-arm64.zip.sha256 >/dev/null) || die "the download is damaged"
   ditto -x -k "$tmp/Flick-Blood-arm64.zip" "$tmp"
@@ -90,6 +91,7 @@ if [ -x "$exe" ]; then
   if "$exe" list >/dev/null 2>&1; then was_running=1; fi
   "$exe" quit >/dev/null 2>&1 || true
 fi
+mkdir -p "$apps"
 rm -rf "$app.new"
 ditto "$new" "$app.new"
 rm -rf "$app"

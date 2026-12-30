@@ -1,6 +1,6 @@
 # Build "Flick Blood.app" for Apple Silicon: test it, use it on screen, sign it with the Developer ID,
-# notarize it, then install it beside the released Rust version. The app is an artifact of the run, which
-# install.sh fetches; nothing is published.
+# notarize it, then install it beside the released Rust version. A build that passes all that replaces the
+# blood-latest pre-release, which install.sh downloads. It never becomes the repo's "latest" release.
 name: macos
 
 on:
@@ -119,3 +119,47 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           FLICK_RUN: ${{ github.run_id }}
+
+  publish:
+    needs: install
+    if: github.ref == 'refs/heads/blood'
+    runs-on: macos-15
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: Flick-Blood-arm64
+          path: dist
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -eu
+          (cd dist && shasum -a 256 -c Flick-Blood-arm64.zip.sha256)
+          cat > notes.md <<N
+          The newest passing build of the \`blood\` branch ($(git rev-parse --short HEAD)), for Macs with Apple Silicon and
+          macOS 15 or later. It installs beside the released Flick:
+
+              curl -fsSL https://github.com/$GH_REPO/raw/blood/install.sh | sh -s -- --service
+          N
+          if gh release view blood-latest >/dev/null 2>&1; then
+            gh api -X PATCH "repos/$GH_REPO/git/refs/tags/blood-latest" -f sha="$GITHUB_SHA" -F force=true >/dev/null
+            gh release upload blood-latest dist/Flick-Blood-arm64.zip dist/Flick-Blood-arm64.zip.sha256 --clobber
+            gh release edit blood-latest --prerelease --latest=false --notes-file notes.md
+          else
+            gh release create blood-latest dist/Flick-Blood-arm64.zip dist/Flick-Blood-arm64.zip.sha256 \
+              --target "$GITHUB_SHA" --prerelease --latest=false --title "Flick Blood (preview)" --notes-file notes.md
+          fi
+      - name: Install it the public way, signed out
+        run: |
+          set -eu
+          if gh auth status >/dev/null 2>&1; then echo "still signed in"; exit 1; fi
+          curl -fsSL "https://github.com/$GITHUB_REPOSITORY/raw/$GITHUB_SHA/install.sh" | sh -s -- --service
+          for _ in $(seq 60); do [ "$("$HOME/.local/bin/flick-blood" list 2>/dev/null)" = web ] && break; sleep 0.25; done
+          [ "$("$HOME/.local/bin/flick-blood" list)" = web ]
+          shasum "/Applications/Flick Blood.app/Contents/MacOS/flick-blood"

@@ -40,6 +40,13 @@ sed -i '' 's/^./x/' "$RUNNER_TEMP/dl/Flick-Blood-arm64.zip.sha256"; (cd "$RUNNER
 has "a damaged download is refused" "$(sh install.sh --from "$RUNNER_TEMP/bad.zip" 2>&1)" "damaged"
 sh install.sh --uninstall
 
+sudo chmod a-w,g-w /Applications && sudo chown root /Applications
+sh install.sh --service >/dev/null || failed=1
+is "without rights to /Applications it goes in ~/Applications" "$(ls -d "$HOME/Applications/Flick Blood.app"; wait_for "$new")" "$HOME/Applications/Flick Blood.app
+web"
+sh install.sh --uninstall
+is "and is removed from there" "$(ls -d "$HOME/Applications/Flick Blood.app" 2>/dev/null)" ""
+
 is "the Rust version is as it was" "$(shasum /Applications/Flick.app/Contents/MacOS/flick "$HOME/.config/flick/init.lua"; readlink "$old")" "$before"
 is "and running" "$("$old" list)" web
 exit $failed

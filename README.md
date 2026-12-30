@@ -17,8 +17,8 @@
 
 > [!NOTE]
 > This is the `blood` branch: flick rewritten in [Blood](https://github.com/anomalyco/blood). It installs beside the
-> released Rust version, as its own app (**Flick Blood**) and command (`flick-blood`). It needs a Mac with Apple Silicon,
-> macOS 15 or later, and [`gh`](https://cli.github.com) signed in to GitHub:
+> released Rust version, as its own app (**Flick Blood**) and command (`flick-blood`). It needs a Mac with Apple Silicon
+> and macOS 15 or later:
 >
 > ```sh
 > curl -fsSL https://github.com/aaronshahriari/flick/raw/blood/install.sh | sh -s -- --service
