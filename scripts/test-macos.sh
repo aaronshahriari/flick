@@ -89,7 +89,10 @@ kill $watcher
 ln -s "$flick" "$HOME/.local/bin/flick-blood"
 is "through a symlink" "$("$HOME/.local/bin/flick-blood" list)" "demo chat"
 "$flick" hide; sleep 1
-a=$(ps -o time= -p $daemon); sleep 10; is "no CPU while hidden (10 s)" "$(ps -o time= -p $daemon)" "$a"
+cpu() { ps -o time= -p $daemon | awk -F: '{print $1 * 60 + $2}'; }
+a=$(cpu); sleep 10; used=$(echo "$(cpu) - $a" | bc)
+# Looking at the config folder twice a second takes a little.
+is "hardly any CPU while hidden ($used s in 10 s)" "$(echo "$used <= 0.05" | bc)" 1
 ps -o rss= -p $daemon | awk '{print "      memory: " int($1/1024) " MB resident"}'
 footprint $daemon 2>/dev/null | grep -i 'phys_footprint:' | head -1
 "$flick" quit; sleep 0.5

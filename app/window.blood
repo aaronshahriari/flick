@@ -126,7 +126,7 @@ priv fn Window.forget_images(mut w: Window) needs { ui.WindowHost } {
     let keep: Map<str, Option<Uploaded>> = Map.new()
     let old = std.mem.replace(mut w.scene.images, Map.new())
     for (key, image) in old.into_entries() {
-        if drawn.contains(key) { keep.insert(key.clone(), image.clone()); continue }
+        if drawn.contains(key) { keep.insert(key.clone(), image); continue }
         if image is .Some(u) { w.sh.release_image(u.id) }
     }
     w.scene.images = move keep

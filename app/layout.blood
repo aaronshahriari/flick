@@ -464,7 +464,7 @@ priv fn pane_layers(mut l: Launcher, mut pane: Pane, spec: flick.core.PickerSpec
     let from = l.pane_y
     let body = layer(a.x + t.padding, a.y + t.padding, w, view)
     let d = pane.doc.body
-    for q in d.quads { if q.y + q.h > from && q.y < from + view { body.quads.push(Quad { y: q.y - from, ..q.clone() }) } }
+    for q in d.quads { if q.y + q.h > from && q.y < from + view { body.quads.push(Quad { y: q.y - from, ..q }) } }
     for x in d.texts { if x.y + x.h > from && x.y < from + view { body.texts.push(Text { y: x.y - from, ..x.clone() }) } }
     for p in d.pictures { if p.y + p.h > from && p.y < from + view { body.pictures.push(Picture { y: p.y - from, ..p.clone() }) } }
     out.push(move body)
