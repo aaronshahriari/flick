@@ -6,12 +6,14 @@ same Lua API, same CLI. The Rust source is the spec: when in doubt, do what it d
 
 ## Status
 
-Linux works: every picker feature, the config, `open`, `toggle`, `hide`, `reload`, `list` and `quit`. Not ported yet:
+Linux and macOS (Apple Silicon, 15 or later) work: the pickers, config, command line, `agent` and `clip`. Not done:
 
-- macOS: `mac/` (panel placement, hotkeys, clipboard history, login items), the build and signing.
-- `flick agent`, `flick clip` and `flick service`. The Rust version's keep working beside this one.
-- SVG icons, and colour emoji (they're drawn in the text's colour).
-- Memory: about 83 MB against the Rust version's 72 MB (PSS, hidden).
+- Linux packages: CI only builds the Mac app. `install.sh` and the README still describe the Rust version.
+- SVG icons, and colour emoji on Linux (they're drawn in the text's colour).
+- Memory on Linux: about 83 MB against the Rust version's 72 MB (PSS, hidden).
+
+`.github/workflows/macos.yml` builds, signs and notarizes "Flick Blood.app" on every push, and `scripts/test-macos.sh` uses
+it there with a real keyboard and mouse. The app and pictures of it are the run's artifacts.
 
 ## Packages
 
@@ -20,7 +22,8 @@ Linux works: every picker feature, the config, `open`, `toggle`, `hide`, `reload
 | `core/` | `flick.core` | types, matcher, key names, text editing, markdown. Pure: `caps: []` | std |
 | `sys/` | `flick.sys` | paths, log, processes, files, SQLite, HTTP, hashes. No Lua, no UI | std, core |
 | `lua/` | `flick.lua` | Lua 5.4.9 (`vendor/`, C) behind a C shim; the `flick.*` API; the config reader | core, sys |
-| `mac/` | `flick.mac` | AppKit: pasteboard, login items, panel placement | core, sys, objc |
+| `mac/` | `flick.mac` | AppKit behind `shim.m`: pasteboard, login items, panel placement, blur | core, sys |
+| `agent/` | `flick.agent` | the pi hook and Rex watcher script, built into the binary | std |
 | `app/` | `flick` | CLI, IPC, agent, clip, the launcher and its window | all, ui |
 | `pkg/` | Blood's `ui` | fetched by `scripts/deps.sh` at a pinned tag, gitignored. Changes go in `patches/*.patch` | |
 

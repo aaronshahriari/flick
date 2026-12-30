@@ -101,7 +101,7 @@ rm -rf "$installed"; cp -R "$1" "$installed"
 item() { HOME=$real_home "$installed/Contents/MacOS/flick-blood" "$@" 2>&1; }
 is "the login item starts off" "$(item service status)" "service off"
 is "it can be turned on" "$(item service on)" "service on"
-sleep 3; echo "      the daemon it started answers: '$(item list)'"
+sleep 3; has "it started the daemon, which says there's no config" "$(item open web)" "config error: can't read"
 is "it can be turned off" "$(item service off)" "service off"
 is "so can the clipboard's" "$(item clip service on; item clip service off)" "clipboard on
 clipboard off"

@@ -46,7 +46,7 @@ flick.picker("demo", {
 flick.picker("chat", {
   footer = true, input = { mode = "compose", placeholder = "Reply…", max_lines = 4 },
   window = { width = 640, height = 420 },
-  theme = { background = "#141414", radius = 20, cursor = "block" },
+  theme = { background = "#14141499", radius = 20, cursor = "block" },
   preview_window = { position = "above" },
   header = { title = "fix the build", subtitle = "~/projects/demo", badge = "pi" },
   preview = function() return { markdown = ("A paragraph of a reply that's long enough to wrap in the pane.\n\n"):rep(9) .. "**The end.**" } end,

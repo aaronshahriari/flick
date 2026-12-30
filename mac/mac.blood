@@ -125,14 +125,13 @@ pub fn press_paste() needs { Mac } fails { flick.sys.Error } {
 // ---- login items ----
 
 @derive(Copy, Eq, Show)
-pub enum LoginStatus { Off, On, NeedsApproval, NotFound }
+pub enum LoginStatus { Off, On, NeedsApproval }
 
 pub fn LoginStatus.describe(s: LoginStatus) -> str {
     match s {
         .Off => "off"
         .On => "on"
         .NeedsApproval => "waiting for approval in System Settings, General, Login Items"
-        .NotFound => "not found: run it from the app in /Applications"
     }
 }
 
@@ -145,7 +144,8 @@ priv fn login(op: i32, label: str) -> LoginStatus needs { Mac } fails { flick.sy
         while n < err.len && err[n] != 0 { n += 1 }
         fail flick.sys.Error { msg: std.text.from_utf8_lossy(err[0..n]) }
     }
-    match r { 1 => .On, 2 => .NeedsApproval, 3 => .NotFound, _ => .Off }
+    // Until it's first turned on, macOS says it can't find it (3).
+    match r { 1 => .On, 2 => .NeedsApproval, _ => .Off }
 }
 
 pub fn login_status(label: str) -> LoginStatus needs { Mac } fails { flick.sys.Error } { login(0, label)? }

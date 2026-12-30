@@ -131,6 +131,7 @@ pub fn Launcher.reload(mut l: Launcher) { l.ask(.Load) }
 pub fn Launcher.open(mut l: Launcher, name: str, arg: Option<str>, now: u64) -> str {
     let .Some(spec) = l.find(name) else {
         if l.config is .None {
+            if l.error is .Some(e) { return "err ${first_line(e)}" }
             l.pending_open = .Some(flick.core.OpenRequest { picker: name.clone(), query: arg.clone() })
             return "ok (config still loading)"
         }
@@ -144,6 +145,9 @@ pub fn Launcher.open(mut l: Launcher, name: str, arg: Option<str>, now: u64) -> 
     l.show(move spec, flick.core.Edit.new(move text), arg.clone(), now)
     "ok"
 }
+
+/// Without a traceback, which is for the log.
+priv fn first_line(s: str) -> str { s[0..s.find("\n") ?? s.len()].clone() }
 
 priv fn Launcher.find(l: Launcher, name: str) -> Option<flick.core.PickerSpec> {
     let .Some(c) = l.config else { return .None }

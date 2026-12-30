@@ -141,6 +141,12 @@ test "compose: typing stays here, enter sends once, and a draft survives a secon
     assert l.pane_to_end
 }
 
+test "without a config that works, opening says why" {
+    let l = Launcher.new()
+    l.reply(.Load { result: .Err("can't read init.lua\nstack traceback:") }, 0)
+    assert l.open("web", .None, 0) == "err config error: can't read init.lua"
+}
+
 test "a config error keeps the launcher as it was" {
     let l = opened("web")
     l.reply(.Load { result: .Err("line 3: oops") }, 0)
