@@ -1,0 +1,50 @@
+Italic faces ("Family:italic") and the generic font names in Window.font, for drawing and for measuring.
+
+--- a/pkg/ui/linux/text_linux.c
++++ b/pkg/ui/linux/text_linux.c
+@@ -143,8 +143,21 @@
+ // FC_POSTSCRIPT_NAME) at 'weight'. With 'exact', only a face whose own name is 'name' counts:
+ // Fontconfig always answers something, so a substitute would otherwise pass for the family asked.
+ static bool fc_find(const char *object, const char *name, int weight, bool exact, FaceFile *out) {
++    // "Family:italic" asks for the family's slanted face, and a generic name for whatever
++    // Fontconfig picks.
++    char base[512];
++    size_t name_len = strlen(name);
++    int slant = FC_SLANT_ROMAN;
++    if (name_len > 7 && name_len - 7 < sizeof(base) && strcmp(name + name_len - 7, ":italic") == 0) {
++        memcpy(base, name, name_len - 7);
++        base[name_len - 7] = 0;
++        name = base;
++        slant = FC_SLANT_ITALIC;
++    }
++    if (strcmp(name, "sans-serif") == 0 || strcmp(name, "monospace") == 0) exact = false;
+     FcPattern *pat = FcPatternCreate();
+     if (!pat) return false;
++    FcPatternAddInteger(pat, FC_SLANT, slant);
+     FcPatternAddString(pat, object, (const FcChar8 *)name);
+     FcPatternAddInteger(pat, FC_WEIGHT, weight);
+     FcConfigSubstitute(NULL, pat, FcMatchPattern);
+--- a/pkg/ui/linux/wgpu_linux.c
++++ b/pkg/ui/linux/wgpu_linux.c
+@@ -2290,8 +2290,21 @@
+ }
+ 
+ static bool ui_measure_fc_find(const char *object, const char *name, int weight, bool exact, MeasureFaceFile *out) {
++    // "Family:italic" asks for the family's slanted face, and a generic name for whatever
++    // Fontconfig picks.
++    char base[512];
++    size_t name_len = strlen(name);
++    int slant = FC_SLANT_ROMAN;
++    if (name_len > 7 && name_len - 7 < sizeof(base) && strcmp(name + name_len - 7, ":italic") == 0) {
++        memcpy(base, name, name_len - 7);
++        base[name_len - 7] = 0;
++        name = base;
++        slant = FC_SLANT_ITALIC;
++    }
++    if (strcmp(name, "sans-serif") == 0 || strcmp(name, "monospace") == 0) exact = false;
+     FcPattern *pat = FcPatternCreate();
+     if (!pat) return false;
++    FcPatternAddInteger(pat, FC_SLANT, slant);
+     FcPatternAddString(pat, object, (const FcChar8 *)name);
+     FcPatternAddInteger(pat, FC_WEIGHT, weight);
+     FcConfigSubstitute(NULL, pat, FcMatchPattern);

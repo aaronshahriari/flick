@@ -1,0 +1,47 @@
+/// Hyprland layer rules for our surface: no open and close animation, and blur behind the panel
+/// when the theme asks for it. They're runtime state that reloading Hyprland's config wipes, so
+/// they're applied again after every `configreloaded`.
+namespace flick
+
+/// Hyprland's event socket. None when it isn't the compositor.
+priv fn hyprland_events() -> Option<std.os.Fd> needs { std.sys.Env, std.sys.Unix } {
+    let .Some(sig) = std.sys.Env.var_non_empty("HYPRLAND_INSTANCE_SIGNATURE") else { return .None }
+    let .Some(run) = std.sys.Env.var_non_empty("XDG_RUNTIME_DIR") else { return .None }
+    (try std.sys.Unix.connect("$run/hypr/$sig/.socket2.sock")).ok()
+}
+
+priv linear struct HyprlandJob { events: std.os.Fd, dirs: flick.sys.Dirs }
+
+/// Until Hyprland closes the socket, which ends the session and us with it.
+priv fn run_hyprland(move job: HyprlandJob) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let HyprlandJob { events, dirs } = move job
+    apply_rules(dirs)
+    let b = std.bytes.Bytes.new()
+    while (std.sys.Fs.read_some(events, mut b) ?? 0) > 0 {
+        // Whole lines only; the rest waits for more.
+        let s = std.text.from_utf8_lossy(b)
+        let end = s.len()
+        while end > 0 && s.byte(end - 1) != '\n' { end -= 1 }
+        if s[0..end].contains("configreloaded>>") { apply_rules(dirs) }
+        b.clear()
+        b.push_str(s[end..s.len()])
+    }
+    std.sys.Fs.close_quiet(move events)
+}
+
+priv fn apply_rules(dirs: flick.sys.Dirs) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    for (name, extra) in [
+        (title_for(false), "")
+        // ignore_alpha: blur only behind the panel, not behind the clear rest of the screen.
+        (title_for(true), ", blur = true, ignore_alpha = 0")
+    ] {
+        let rule = "hl.layer_rule({ match = { namespace = \"^$name$$\" }, no_anim = true$extra })"
+        match try flick.sys.run(flick.sys.Cmd { argv: ["hyprctl", "eval", rule] }) {
+            .Ok(o) => {
+                let said = std.text.from_utf8_lossy(o.stdout).trim()
+                if o.code != 0 || said.starts_with("error") { dirs.log("hyprland: layer rule failed: $said ${std.text.from_utf8_lossy(o.stderr).trim()}") }
+            }
+            .Err(e) => dirs.log("hyprland: ${e.msg}")
+        }
+    }
+}

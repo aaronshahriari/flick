@@ -44,7 +44,7 @@ test "pane visibility merges through globals, pickers and overrides" {
         let dir = std.r#test.TempDir.with_prefix("flick-lua")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path()
-        let rt = Runtime.new(setup_dirs(root))
+        let rt = Runtime.new(setup_dirs(root), true)
         defer Runtime.close(move rt)
         for global in ["false", "{ visible = false, height = 0.61 }"] {
             write_config(root, "flick.setup { preview = $global, ${r#"pickers = {
@@ -76,7 +76,7 @@ test "settings: every kind, inherited tables, and the order of overrides" {
         let dir = std.r#test.TempDir.with_prefix("flick-lua")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path()
-        let rt = Runtime.new(setup_dirs(root))
+        let rt = Runtime.new(setup_dirs(root), true)
         defer Runtime.close(move rt)
         write_config(root, r##"
             local base = { accent = "#ff0000", radius = 3 }
@@ -119,7 +119,7 @@ test "a bad config says what's wrong and keeps the old one working" {
         let dir = std.r#test.TempDir.with_prefix("flick-lua")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path()
-        let rt = Runtime.new(setup_dirs(root))
+        let rt = Runtime.new(setup_dirs(root), true)
         defer Runtime.close(move rt)
         assert header_of(mut rt, "1") == "error: the config hasn't loaded"
         assert (try loaded(mut rt)) is .Err(_)
@@ -149,7 +149,7 @@ test "items: strings, fields, icons, matches, bad UTF-8 and stale references" {
         let dir = std.r#test.TempDir.with_prefix("flick-lua")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path()
-        let rt = Runtime.new(setup_dirs(root))
+        let rt = Runtime.new(setup_dirs(root), true)
         defer Runtime.close(move rt)
         write_config(root, r##"
             local n = 0
@@ -199,7 +199,7 @@ test "compose: the action gets the whole text and the argument" {
         let dir = std.r#test.TempDir.with_prefix("flick-lua")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path()
-        let rt = Runtime.new(setup_dirs(root))
+        let rt = Runtime.new(setup_dirs(root), true)
         defer Runtime.close(move rt)
         write_config(root, "$EVAL${r#"
             calls = 0
@@ -222,7 +222,7 @@ test "json keeps integers, empty arrays and nesting, and sorts keys" {
         let dir = std.r#test.TempDir.with_prefix("flick-lua")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path()
-        let rt = Runtime.new(setup_dirs(root))
+        let rt = Runtime.new(setup_dirs(root), true)
         defer Runtime.close(move rt)
         write_config(root, "$EVAL${r#"
             function round(s) return flick.json.encode(flick.json.decode(s)) end"#}")?
@@ -244,7 +244,7 @@ test "flick.* functions" {
         let dir = std.r#test.TempDir.with_prefix("flick-lua")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path()
-        let rt = Runtime.new(setup_dirs(root))
+        let rt = Runtime.new(setup_dirs(root), true)
         defer Runtime.close(move rt)
         write_config(root, "$EVAL${r#"
             function run(...) local o, c, e = flick.run(...); return o .. "|" .. c .. "|" .. e end"#}")?
@@ -275,7 +275,7 @@ test "the config that ships with flick loads" {
             let .Some(b) = flick.sys.read_file("$here/$f") else { assert false; return }
             flick.sys.write_file("${root}/$f", b)?
         }
-        let rt = Runtime.new(setup_dirs(root))
+        let rt = Runtime.new(setup_dirs(root), true)
         defer Runtime.close(move rt)
         let c = loaded(mut rt)?
         assert c.find("web") is .Some(_)

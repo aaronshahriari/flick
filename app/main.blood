@@ -1,3 +1,73 @@
+/// The command line.
 namespace flick
 
-pub fn main() -> u8 needs { std.sys.Stdio } { std.sys.Stdio.eprintln(flick.sys.NAME); 0 }
+priv const USAGE: str = """
+    flick: a Lua-configured launcher
+
+    USAGE:
+      ${flick.sys.NAME} [daemon]             run the launcher (once, at login)
+      ${flick.sys.NAME} open <picker> [arg]  show a picker, with a query (or ctx.arg)
+      ${flick.sys.NAME} toggle <picker>      show, or hide if already showing
+      ${flick.sys.NAME} hide                 hide the launcher
+      ${flick.sys.NAME} reload               reload the Lua config
+      ${flick.sys.NAME} list                 list picker names
+      ${flick.sys.NAME} quit                 stop the daemon
+
+    open, toggle and reload start the daemon if it isn't running. Bind them in your window
+    manager, for example in Hyprland: o.bind("SUPER + SPACE", "Flick", "${flick.sys.NAME} toggle web")
+
+    Config: $$FLICK_CONFIG or ~/.config/flick/init.lua
+    Log:    ~/.cache/flick/${flick.sys.NAME}.log
+    """
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost, ui.WaylandHost, flick.lua.Shim, flick.sys.SetEnv, std.sys.Host, std.sys.Threads.Live } {
+        let args = std.os.args()
+        let dirs = flick.sys.Dirs.find()
+        let first = args.get_cloned(0) ?? "daemon"
+        match first {
+            "daemon" | "run" => { flick.sys.fix_path(dirs); daemon(dirs) }
+            "help" | "-h" | "--help" => say(USAGE)
+            _ => finish(try send_or_start(dirs, args))
+        }
+    }
+}
+
+priv fn say(s: str) -> u8 needs { std.sys.Stdio } {
+    let _ = (try std.sys.Stdio.write_out("$s\n")).ok()
+    0
+}
+
+priv fn complain(s: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("${flick.sys.NAME}: $s")
+    1
+}
+
+/// A key bound to `flick toggle web` works from a cold start: the daemon is started first. `quit`,
+/// `hide` and `list` don't start one.
+priv fn send_or_start(dirs: flick.sys.Dirs, args: Vec<str>) -> str needs { std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Threads } fails { flick.sys.Error } {
+    if flick.core.parse_command(args) is .Err(e) { fail flick.sys.Error { msg: e.clone() } }
+    if is_running(dirs) || args[0] == "list" { return send(dirs, args)? }
+    if args[0] == "quit" || args[0] == "hide" { return "ok" }
+    let cs = flick.sys.Children.new()
+    let r = try cs.spawn(flick.sys.Cmd { argv: [dirs.exe.clone(), "daemon"] })
+    let reply: Result<str, flick.sys.Error> = .Err(flick.sys.Error { msg: "the daemon didn't start; see ${dirs.log_path()}" })
+    if r is .Err(e) { reply = .Err(e.clone()) } else {
+        for _ in 0..200 {
+            std.sys.Clock.sleep(std.time.millis(20))
+            if is_running(dirs) { reply = try send(dirs, args); break }
+        }
+    }
+    // The daemon outlives us, so exit instead of waiting for it.
+    std.sys.Process.exit(finish(move reply))
+    flick.sys.Children.join(move cs)
+    ""
+}
+
+/// Print the answer. Gives the exit status.
+priv fn finish(move r: Result<str, flick.sys.Error>) -> u8 needs { std.sys.Stdio } {
+    match r {
+        .Ok(s) => if s.starts_with("err ") { complain(s[4..s.len()]) } else if s == "ok" || s.is_empty() { 0 } else { say(s) }
+        .Err(e) => complain(e.msg)
+    }
+}

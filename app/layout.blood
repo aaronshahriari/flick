@@ -1,0 +1,499 @@
+/// Where everything in the panel goes, from the launcher's state and the theme. Only rows that
+/// show are built, so the number of rows doesn't matter.
+namespace flick
+
+/// One frame, in points from the panel's corner.
+pub struct Frame {
+    pub w: f32
+    pub h: f32
+    pub layers: Vec<Layer> = []
+    /// The rows' area, for the mouse. Zero sized without a list.
+    pub list: Area = Area {}
+    pub pane: Area = Area {}
+}
+
+@derive(Copy, Eq, Show)
+pub struct Area { pub x: f32 = 0.0, pub y: f32 = 0.0, pub w: f32 = 0.0, pub h: f32 = 0.0 }
+
+pub fn Area.has(a: Area, x: f32, y: f32) -> bool { x >= a.x && y >= a.y && x < a.x + a.w && y < a.y + a.h }
+
+/// The pane's layout, kept while nothing it depends on changes.
+pub struct Pane { key: Option<PaneKey> = .None, doc: Doc = Doc { body: Layer { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } } }
+
+@derive(Eq)
+priv struct PaneKey { rev: u64, item: Option<flick.core.ItemRef>, session: u64, width: f32, theme: flick.core.Theme }
+
+priv fn input_height(t: flick.core.Theme) -> f32 { t.input_height ?? (t.input_font_size * 3.0) }
+
+/// The panel's height: what the config says, or what fits `max_rows` rows.
+pub fn panel_height(p: flick.core.PickerSpec) -> f32 {
+    let t = p.theme
+    let .Some(rows) = p.window.max_rows else { return p.window.height }
+    t.border_width * 3.0 + input_height(t) + t.list_padding * 2.0 + rows.to_f32() * t.row_height + (if p.footer { t.footer_height } else { 0.0 })
+}
+
+priv fn layer(x: f32, y: f32, w: f32, h: f32) -> Layer { Layer { x, y, w: std.num.max(w, 0.0), h: std.num.max(h, 0.0) } }
+
+priv fn Layer.text(mut l: Layer, x: f32, y: f32, w: f32, h: f32, text: view str, size: f32, face: u8, color: flick.core.Rgba) {
+    if w > 1.0 && !text.is_empty() { l.texts.push(Text { x, y, w, h, text: text.to_owned(), size, face, color }) }
+}
+
+/// `c` as it looks on an opaque `under`. Themes are written for blending in sRGB, and the GPU
+/// blends in linear light, where a faint white comes out much too bright.
+priv fn on(c: flick.core.Rgba, under: flick.core.Rgba) -> flick.core.Rgba {
+    if under.a != 255 || c.a == 255 || c.a == 0 { return c }
+    let a = c.a.to_u32()
+    flick.core.Rgba { r: mix(c.r, under.r, a), g: mix(c.g, under.g, a), b: mix(c.b, under.b, a) }
+}
+
+priv fn mix(over: u8, under: u8, a: u32) -> u8 { ((over.to_u32() * a + under.to_u32() * (255 - a) + 127) / 255).to_u8() }
+
+/// The theme with every colour as it looks on the panel's background.
+pub fn solid(move t: flick.core.Theme) -> flick.core.Theme {
+    let bg = t.background
+    t.foreground = on(t.foreground, bg)
+    t.muted = on(t.muted, bg)
+    t.accent = on(t.accent, bg)
+    t.selection = on(t.selection, bg)
+    t.border = on(t.border, bg)
+    t.matched = on(t.matched, bg)
+    t.error = on(t.error, bg)
+    t.preview_background = on(t.preview_background, bg)
+    if t.cursor_color is .Some(c) { t.cursor_color = .Some(on(c, bg)) }
+    if t.prompt is .Some(c) { t.prompt = .Some(on(c, bg)) }
+    if t.placeholder is .Some(c) { t.placeholder = .Some(on(c, bg)) }
+    if t.subtitle_foreground is .Some(c) { t.subtitle_foreground = .Some(on(c, bg)) }
+    if t.badge_foreground is .Some(c) { t.badge_foreground = .Some(on(c, bg)) }
+    if t.badge_background is .Some(c) { t.badge_background = .Some(on(c, bg)) }
+    if t.badge_border is .Some(c) { t.badge_border = .Some(on(c, bg)) }
+    if t.footer_foreground is .Some(c) { t.footer_foreground = .Some(on(c, bg)) }
+    if t.divider is .Some(c) { t.divider = .Some(on(c, bg)) }
+    t
+}
+
+/// Lay out the panel at `w` by `h`. Also brings the scroll positions within what there is to see.
+pub fn lay_out(mut l: Launcher, mut pane: Pane, w: f32, h: f32) -> Frame needs { Measure } {
+    let t = solid(l.theme())
+    let f = Frame { w, h }
+    let bw = t.border_width
+    let (x, iw) = (bw, w - bw * 2.0)
+    let (top, bottom) = (bw, h - bw)
+    let rule = t.divider ?? t.border
+    let spec = l.picker.clone() ?? flick.core.PickerSpec { name: "", prompt: "", footer: false }
+    spec.theme = t.clone()
+
+    if l.header is .Some(head) {
+        let hl = header_layer(head, t, x, top, iw)
+        top += hl.h
+        f.layers.push(move hl)
+    }
+    if spec.footer {
+        bottom -= t.footer_height
+        f.layers.push(footer_layer(spec, t, x, bottom, iw))
+    }
+
+    let list = spec.has_list() || l.picker is .None
+    let wants_pane = spec.has_preview && l.preview_visible
+    // Without a list there's nothing to sit beside, so the pane stacks.
+    let stacked = wants_pane && (spec.preview.position == .Above || !list)
+    let input = if spec.compose() { compose_layer(mut l, spec, x, iw, bottom - top) } else { input_layer(l, spec, x, iw) }
+    let at_top = spec.input.position == .Top
+    let line = if list { bw } else { 0.0 }
+    let error_h = if !list && l.error is .Some(e) { error_height(e, t, iw - 16.0) + 12.0 } else { 0.0 }
+
+    if stacked {
+        let room = bottom - top - input.h - line - error_h
+        let ph = if list { std.num.min(h * spec.preview.height, room) } else { room }
+        f.pane = Area { x, y: top, w: iw, h: std.num.max(ph, 0.0) }
+        pane_layers(mut l, mut pane, spec, f.pane, mut f.layers)
+        f.layers.push(line_layer(x, top + ph - bw, iw, bw, rule))
+        top += ph
+    }
+    if error_h > 0.0 {
+        if l.error is .Some(e) { f.layers.push(error_layer(e, t, x + 8.0, top + 6.0, iw - 16.0)) }
+        top += error_h
+    }
+    if at_top {
+        input.y = top
+        top += input.h
+        if list { f.layers.push(line_layer(x, top, iw, bw, rule)); top += bw }
+    } else {
+        bottom -= input.h
+        input.y = bottom
+        if list { bottom -= bw; f.layers.push(line_layer(x, bottom, iw, bw, rule)) }
+    }
+    f.layers.push(move input)
+
+    if list {
+        let side = if wants_pane && !stacked { iw * spec.preview.width } else { 0.0 }
+        f.list = Area { x, y: top, w: iw - side, h: std.num.max(bottom - top, 0.0) }
+        rows_layer(mut l, spec, f.list, mut f.layers)
+        if side > 0.0 {
+            f.pane = Area { x: x + iw - side, y: top, w: side, h: f.list.h }
+            pane_layers(mut l, mut pane, spec, f.pane, mut f.layers)
+            f.layers.push(line_layer(f.pane.x, top, bw, f.list.h, rule))
+        }
+        if l.error is .Some(e) {
+            let eh = std.num.min(error_height(e, t, iw - 16.0), std.num.max(bottom - top - 16.0, 0.0))
+            let el = error_layer(e, t, x + 8.0, bottom - 8.0 - eh, iw - 16.0)
+            el.h = eh
+            f.layers.push(move el)
+        }
+    }
+    f
+}
+
+priv fn line_layer(x: f32, y: f32, w: f32, h: f32, c: flick.core.Rgba) -> Layer {
+    let l = layer(x, y, w, h)
+    l.quads.push(Quad { x: 0.0, y: 0.0, w, h, fill: .Some(c) })
+    l
+}
+
+// ---- header and footer ----
+
+priv fn header_layer(head: flick.core.Header, t: flick.core.Theme, x: f32, y: f32, w: f32) -> Layer needs { Measure } {
+    let (pad, small) = (t.padding + 4.0, t.subtitle_font_size ?? (t.font_size - 2.0))
+    let (lh, sh) = (t.font_size * LEADING, small * LEADING)
+    let text_h = lh + (if head.subtitle is .Some(_) { sh } else { 0.0 })
+    let l = layer(x, y, w, text_h + 16.0 + t.border_width)
+    let right = w - pad
+    if head.badge is .Some(b) { right = badge(mut l, b, t, right, 8.0, text_h) - t.gap }
+    l.text(pad, 8.0, right - pad, lh, head.title, t.font_size, SEMIBOLD, t.foreground)
+    if head.subtitle is .Some(s) { l.text(pad, 8.0 + lh, right - pad, sh, s, small, TEXT, t.subtitle_foreground ?? t.muted) }
+    l.quads.push(Quad { x: 0.0, y: text_h + 16.0, w, h: t.border_width, fill: .Some(t.divider ?? t.border) })
+    l
+}
+
+/// Draw a badge that ends at `right`, centred in the height. Gives its left edge.
+priv fn badge(mut l: Layer, text: str, t: flick.core.Theme, right: f32, y: f32, h: f32) -> f32 needs { Measure } {
+    let size = t.badge_font_size ?? (t.font_size - 3.0)
+    let tw = std.num.min(Measure.width(text, size, TEXT), l.w / 3.0)
+    let bh = size * LEADING + 2.0
+    let left = right - tw - 14.0
+    l.quads.push(Quad { x: left, y: y + (h - bh) / 2.0, w: tw + 14.0, h: bh, fill: t.badge_background, radius: t.badge_radius, border: .Some(t.badge_border ?? t.border), border_w: 1.0 })
+    l.text(left + 7.0, y + (h - bh) / 2.0, tw + SLACK, bh, text, size, TEXT, t.badge_foreground ?? t.muted)
+    left
+}
+
+priv fn footer_layer(spec: flick.core.PickerSpec, t: flick.core.Theme, x: f32, y: f32, w: f32) -> Layer needs { Measure } {
+    let l = layer(x, y, w, t.footer_height)
+    let pad = t.padding + 4.0
+    l.quads.push(Quad { x: 0.0, y: 0.0, w, h: t.border_width, fill: .Some(t.divider ?? t.border) })
+    let close = hint_width("escape", "close", t)
+    let at = pad
+    for a in spec.actions {
+        if a.label is .Some(label) {
+            let hw = hint_width(a.key, label, t)
+            // What doesn't fit is left out whole.
+            if at + hw > w - pad - close - 14.0 { break }
+            hint(mut l, a.key, label, t, at)
+            at += hw + 14.0
+        }
+    }
+    hint(mut l, "escape", "close", t, w - pad - close)
+    l
+}
+
+priv fn footer_size(t: flick.core.Theme) -> f32 { t.footer_font_size ?? (t.font_size - 3.0) }
+
+priv fn hint_width(key: str, label: str, t: flick.core.Theme) -> f32 needs { Measure } {
+    let size = footer_size(t)
+    Measure.width(flick.core.pretty_key(key, std.os.macos()), size, TEXT) + 15.0 + Measure.width(label, size, TEXT)
+}
+
+priv fn hint(mut l: Layer, key: str, label: str, t: flick.core.Theme, x: f32) needs { Measure } {
+    let size = footer_size(t)
+    let k = flick.core.pretty_key(key, std.os.macos())
+    let kw = Measure.width(k, size, TEXT)
+    let kh = size * LEADING
+    l.quads.push(Quad { x, y: (l.h - kh) / 2.0, w: kw + 10.0, h: kh, fill: .Some(t.selection), radius: 4.0 })
+    l.text(x + 5.0, 0.0, kw + SLACK, l.h, k, size, TEXT, t.foreground)
+    l.text(x + kw + 15.0, 0.0, Measure.width(label, size, TEXT) + SLACK, l.h, label, size, TEXT, t.footer_foreground ?? t.muted)
+}
+
+// ---- the input ----
+
+priv fn input_layer(l: Launcher, spec: flick.core.PickerSpec, x: f32, w: f32) -> Layer needs { Measure } {
+    let t = spec.theme
+    let h = input_height(t)
+    let out = layer(x, 0.0, w, h)
+    let (pad, size) = (t.padding + 4.0, t.input_font_size)
+    let left = pad
+    if !spec.prompt.is_empty() {
+        let pw = Measure.width(spec.prompt, size, SEMIBOLD)
+        out.text(left, 0.0, pw + SLACK, h, spec.prompt, size, SEMIBOLD, t.prompt ?? t.accent)
+        left += pw + t.gap
+    }
+    let right = w - pad
+    if spec.count && spec.has_list() {
+        let count = "${if l.loading() { "… " } else { "" }}${l.rows.len()}/${l.total}"
+        let cs = t.font_size - 2.0
+        let cw = Measure.width(count, cs, TEXT)
+        out.text(right - cw, 0.0, cw + SLACK, h, count, cs, TEXT, t.muted)
+        right -= cw + t.gap
+    }
+    let room = right - left
+    let ch = size * 1.25
+    let top = (h - ch) / 2.0
+    let caret = Caret { x: left, y: top, w: size * 0.6, h: ch }
+    let text = l.edit.text
+    if text.is_empty() {
+        draw_caret(mut out, caret, t)
+        out.text(left + (if t.cursor == .Bar { 0.0 } else { caret.w }), 0.0, room, h, spec.placeholder, size, TEXT, t.placeholder ?? t.muted)
+        return out
+    }
+    // A long query keeps its caret in view: skip leading characters until it fits.
+    let at = l.edit.cursor
+    let from: u64 = 0
+    let before = Measure.width(text[0..at], size, TEXT)
+    while before > room - caret.w && from < at {
+        from = flick.core.next_boundary(text, from + (at - from) / 8)
+        before = Measure.width(text[from..at], size, TEXT)
+    }
+    caret.x = left + before
+    let next = flick.core.next_boundary(text, at)
+    if next > at && text.byte(at) != ' ' { caret.w = Measure.width(text[at..next], size, TEXT) }
+    draw_caret(mut out, caret, t)
+    if t.cursor == .Block && next > at {
+        out.text(left, 0.0, before + SLACK, h, text[from..at], size, TEXT, t.foreground)
+        out.text(caret.x, 0.0, caret.w + SLACK, h, text[at..next], size, TEXT, opaque(t.background))
+        out.text(caret.x + caret.w, 0.0, right - caret.x - caret.w, h, text[next..text.len()], size, TEXT, t.foreground)
+    } else {
+        out.text(left, 0.0, room, h, text[from..text.len()], size, TEXT, t.foreground)
+    }
+    out
+}
+
+priv fn opaque(c: flick.core.Rgba) -> flick.core.Rgba { flick.core.Rgba { a: 255, ..c } }
+
+/// The character cell the cursor is on.
+priv struct Caret { x: f32, y: f32, w: f32, h: f32 }
+
+priv fn draw_caret(mut l: Layer, c: Caret, t: flick.core.Theme) {
+    let fill = Option.Some(t.cursor_color ?? t.accent)
+    let cw = t.cursor_width
+    l.quads.push(match t.cursor {
+        .Bar => Quad { x: c.x, y: c.y, w: cw, h: c.h, fill, radius: cw / 2.0 }
+        .Block => Quad { x: c.x, y: c.y, w: c.w, h: c.h, fill }
+        .Underline => Quad { x: c.x, y: c.y + c.h - cw, w: c.w, h: cw, fill }
+    })
+}
+
+/// The multi-line box: grows to `max_lines`, then scrolls to keep the caret in view.
+priv fn compose_layer(mut l: Launcher, spec: flick.core.PickerSpec, x: f32, w: f32, room: f32) -> Layer needs { Measure } {
+    let t = spec.theme
+    let size = t.font_size
+    let lh = size * 1.5
+    let pad = t.padding + 4.0
+    let pad_y = std.num.max((input_height(t) - lh) / 2.0, 6.0)
+    let pw = if spec.prompt.is_empty() { 0.0 } else { Measure.width(spec.prompt, size, SEMIBOLD) + t.gap }
+    let left = pad + pw
+    let text = l.edit.text.replace("\t", " ")
+    let lines = wrap(text, [], false, size, w - left - pad)
+    let shown = std.num.min(lines.len(), spec.input.max_lines.to_u64()).to_f32() * lh
+    shown = std.num.min(shown, std.num.max(room - pad_y * 2.0, lh))
+    let out = layer(x, 0.0, w, shown + pad_y * 2.0)
+    out.text(pad, pad_y, pw, lh, spec.prompt, size, SEMIBOLD, t.prompt ?? t.accent)
+
+    let at = l.edit.cursor
+    let on = line_of(lines, at)
+    let caret_y = on.to_f32() * lh
+    if l.reveal_caret {
+        if caret_y < l.compose_y { l.compose_y = caret_y }
+        if caret_y + lh > l.compose_y + shown { l.compose_y = caret_y + lh - shown }
+        l.reveal_caret = false
+    }
+    l.compose_y = std.num.clamp(l.compose_y, 0.0, std.num.max(lines.len().to_f32() * lh - shown, 0.0))
+
+    let ch = std.num.min(size * 1.25, lh)
+    let caret = Caret { x: left + x_of(text, lines[on], at, size), y: pad_y + caret_y - l.compose_y + (lh - ch) / 2.0, w: size * 0.6, h: ch }
+    let next = flick.core.next_boundary(text, at)
+    let visible = next > at && text.byte(at) != ' ' && text.byte(at) != '\n'
+    if visible { caret.w = Measure.width(text[at..next], size, TEXT) }
+    if caret.y + ch > 0.0 && caret.y < out.h { draw_caret(mut out, caret, t) }
+    if text.is_empty() {
+        out.text(left + (if t.cursor == .Bar { 0.0 } else { caret.w }), pad_y, w - left - pad, lh, spec.placeholder, size, TEXT, t.placeholder ?? t.muted)
+        return out
+    }
+    for i in 0..lines.len() {
+        let y = pad_y + i.to_f32() * lh - l.compose_y
+        // Whole lines only: the box has no clip of its own inside its padding.
+        if y < pad_y - 0.5 || y + lh > pad_y + shown + 0.5 { continue }
+        for p in lines[i].pieces { out.text(left + p.x, y, p.w + SLACK, lh, text[p.start..p.end], size, TEXT, t.foreground) }
+    }
+    if visible && t.cursor == .Block {
+        out.text(caret.x, caret.y - (lh - ch) / 2.0, caret.w + SLACK, lh, text[at..next], size, TEXT, opaque(t.background))
+    }
+    out
+}
+
+// ---- rows ----
+
+priv fn rows_layer(mut l: Launcher, spec: flick.core.PickerSpec, a: Area, mut out: Vec<Layer>) needs { Measure } {
+    let t = spec.theme
+    let rh = std.num.max(t.row_height, 1.0)
+    let view = std.num.max(a.h - t.list_padding * 2.0, 0.0)
+    l.list_page = view
+    let full = l.rows.len().to_f32() * rh
+    let sel = l.selected.to_f32() * rh
+    match l.reveal {
+        .Nearest => {
+            if sel < l.list_y { l.list_y = sel }
+            if sel + rh > l.list_y + view { l.list_y = sel + rh - view }
+        }
+        .Center => l.list_y = sel - (view - rh) / 2.0
+        .None => ()
+    }
+    l.reveal = .None
+    l.list_y = std.num.clamp(l.list_y, 0.0, std.num.max(full - view, 0.0))
+
+    let list = layer(a.x, a.y, a.w, a.h)
+    let first = (std.num.max(l.list_y - t.list_padding, 0.0) / rh).to_u64()
+    let i = first
+    while i < l.rows.len() {
+        let y = t.list_padding + i.to_f32() * rh - l.list_y
+        if y >= a.h { break }
+        // The matcher needs scratch space of the launcher's, so it can't look at an item in place.
+        let found: Option<flick.core.Item> = .None
+        if l.item(l.rows[i]) is .Some(it) { found = .Some(it.to_owned()) }
+        if found is .Some(item) {
+            let marks = l.matcher.highlights(item)
+            row(mut list, item, marks, i == l.selected, spec, y, rh)
+        }
+        i += 1
+    }
+    out.push(move list)
+}
+
+priv fn row(mut l: Layer, item: flick.core.Item, marks: Vec<flick.core.Span>, selected: bool, spec: flick.core.PickerSpec, y: f32, h: f32) needs { Measure } {
+    let t = spec.theme
+    let fg = if selected { t.selection_foreground } else { t.foreground }
+    if selected {
+        l.quads.push(Quad { x: t.row_margin, y, w: l.w - t.row_margin * 2.0, h, fill: .Some(t.selection), radius: t.row_radius ?? std.num.max(t.radius - 4.0, 2.0) })
+    }
+    let left = t.row_margin + t.padding - 2.0
+    let right = l.w - left
+    if spec.icons {
+        if item.icon is .Some(icon) {
+            match icon {
+                .Image { path } => l.pictures.push(Picture { x: left, y: y + (h - t.icon_size) / 2.0, w: t.icon_size, h: t.icon_size, path: path.clone() })
+                .Text { text } => {
+                    let size = t.icon_size * 0.85
+                    let iw = Measure.width(text, size, TEXT)
+                    l.text(left + (t.icon_size - iw) / 2.0, y, iw + SLACK, h, text, size, TEXT, fg)
+                }
+            }
+            left += t.icon_size + t.gap
+        }
+    }
+    if spec.badges {
+        if item.badge is .Some(b) { right = badge(mut l, b, t, right, y, h) - t.gap }
+    }
+    let small = t.subtitle_font_size ?? (t.font_size - 2.0)
+    let muted = t.subtitle_foreground ?? t.muted
+    let title_y = y
+    let title_h = h
+    let title_w = right - left
+    if item.subtitle is .Some(sub) && !sub.is_empty() {
+        if t.subtitle == .Below {
+            let (lh, sh) = (t.font_size * 1.35, small * 1.4)
+            title_y = y + (h - lh - sh) / 2.0
+            title_h = lh
+            l.text(left, title_y + lh, right - left, sh, sub, small, TEXT, muted)
+        } else if t.subtitle == .Inline {
+            title_w = std.num.min(Measure.width(item.title, t.font_size, TEXT) + SLACK, title_w * 0.7)
+            let sx = left + title_w + 8.0
+            l.text(sx, y, right - sx, h, sub, small, TEXT, muted)
+        }
+    }
+    title(mut l, item.title, marks, left, title_y, title_w, title_h, t, fg)
+}
+
+/// The title, with the characters that matched in their own colour.
+priv fn title(mut l: Layer, text: str, marks: Vec<flick.core.Span>, x: f32, y: f32, w: f32, h: f32, t: flick.core.Theme, fg: flick.core.Rgba) needs { Measure } {
+    if marks.is_empty() { l.text(x, y, w, h, text, t.font_size, TEXT, fg); return }
+    let end = x + w
+    let (at, pos): (u64, f32) = (0, x)
+    let next: u64 = 0
+    while at < text.len() {
+        while next < marks.len() && marks[next].end <= at { next += 1 }
+        let hit = next < marks.len() && marks[next].start <= at
+        let to = if next == marks.len() { text.len() } else if hit { marks[next].end } else { marks[next].start }
+        let face = if hit { BOLD } else { TEXT }
+        let pw = Measure.width(text[at..to], t.font_size, face)
+        let cut = pos + pw > end
+        l.text(pos, y, if cut { end - pos } else { pw + SLACK }, h, text[at..to], t.font_size, face, if hit { t.matched } else { fg })
+        if cut { return }
+        pos += pw
+        at = to
+    }
+}
+
+// ---- the pane ----
+
+priv fn pane_layers(mut l: Launcher, mut pane: Pane, spec: flick.core.PickerSpec, a: Area, mut out: Vec<Layer>) needs { Measure } {
+    let t = spec.theme
+    let bg = layer(a.x, a.y, a.w, a.h)
+    bg.quads.push(Quad { x: 0.0, y: 0.0, w: a.w, h: a.h, fill: .Some(t.preview_background) })
+    out.push(move bg)
+    let (w, view) = (a.w - t.padding * 2.0, std.num.max(a.h - t.padding * 2.0, 0.0))
+    l.pane_page = view
+    let key = PaneKey { rev: l.pane_rev, item: l.selected_ref(), session: l.session, width: w, theme: t.clone() }
+    let fresh = if pane.key is .Some(old) { old == key } else { false }
+    if !fresh {
+        pane.doc = if l.shown() is .Some(s) { lay_out_preview(s, t, w) } else { Doc { body: layer(0.0, 0.0, w, 0.0) } }
+        pane.key = .Some(move key)
+    }
+    let most = if spec.preview.scrolls() { std.num.max(pane.doc.height - view, 0.0) } else { 0.0 }
+    if l.pane_to_end { l.pane_y = most; l.pane_to_end = false }
+    l.pane_y = std.num.clamp(l.pane_y, 0.0, most)
+
+    let from = l.pane_y
+    let body = layer(a.x + t.padding, a.y + t.padding, w, view)
+    let d = pane.doc.body
+    for q in d.quads { if q.y + q.h > from && q.y < from + view { body.quads.push(Quad { y: q.y - from, ..q.clone() }) } }
+    for x in d.texts { if x.y + x.h > from && x.y < from + view { body.texts.push(Text { y: x.y - from, ..x.clone() }) } }
+    for p in d.pictures { if p.y + p.h > from && p.y < from + view { body.pictures.push(Picture { y: p.y - from, ..p.clone() }) } }
+    out.push(move body)
+}
+
+// ---- errors ----
+
+priv fn error_lines(e: str, size: f32, w: f32) -> Vec<Line> needs { Measure } {
+    wrap(e, [flick.core.Run { len: std.u64.MAX, code: true }], false, size, w - 20.0)
+}
+
+/// The panel shows what went wrong; the traceback is for the log.
+priv fn error_text(e: str) -> str {
+    let at = e.find("\nstack traceback:") ?? e.len()
+    let shown = e[0..at].clone()
+    shown.replace("\t", "  ")
+}
+
+priv fn error_height(e: str, t: flick.core.Theme, w: f32) -> f32 needs { Measure } {
+    let size = t.font_size - 2.0
+    error_lines(error_text(e), size, w).len().to_f32() * size * 1.4 + 20.0
+}
+
+priv fn error_layer(e: str, t: flick.core.Theme, x: f32, y: f32, w: f32) -> Layer needs { Measure } {
+    let msg = error_text(e)
+    let size = t.font_size - 2.0
+    let lh = size * 1.4
+    let lines = error_lines(msg, size, w)
+    let l = layer(x, y, w, lines.len().to_f32() * lh + 20.0)
+    l.quads.push(Quad { x: 0.0, y: 0.0, w, h: l.h, fill: .Some(opaque(t.background)), radius: 8.0, border: .Some(t.error), border_w: 1.0 })
+    for i in 0..lines.len() {
+        for p in lines[i].pieces { l.text(10.0 + p.x, 10.0 + i.to_f32() * lh, p.w + SLACK, lh, msg[p.start..p.end], size, MONO, t.error) }
+    }
+    l
+}
+
+/// The row at a point in the panel.
+pub fn row_at(l: Launcher, f: Frame, x: f32, y: f32) -> Option<u64> {
+    if !f.list.has(x, y) { return .None }
+    let t = l.theme()
+    let at = y - f.list.y - t.list_padding + l.list_y
+    if at < 0.0 { return .None }
+    let i = (at / std.num.max(t.row_height, 1.0)).to_u64()
+    if i < l.rows.len() { .Some(i) } else { .None }
+}

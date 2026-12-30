@@ -1,0 +1,62 @@
+/// A line each way over a Unix socket, so anything can drive the running launcher: one JSON array
+/// of strings in, one line of text back.
+namespace flick
+
+priv linear struct IpcJob { listener: std.os.Fd, dirs: flick.sys.Dirs, out: Outbox }
+
+pub fn is_running(d: flick.sys.Dirs) -> bool needs { std.sys.Unix, std.sys.Fs } {
+    match try std.sys.Unix.connect(d.socket()) { .Ok(fd) => { std.sys.Fs.close_quiet(move fd); true }, .Err(_) => false }
+}
+
+/// Send a command and wait for its answer.
+pub fn send(d: flick.sys.Dirs, args: Vec<str>) -> str needs { std.sys.Unix, std.sys.Fs } fails { flick.sys.Error } {
+    let fd = try { std.sys.Unix.connect(d.socket())? } catch {
+        std.sys.IoError { .. } => fail flick.sys.Error { msg: "the daemon isn't running; start it with `${flick.sys.NAME} daemon`" }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    try {
+        std.sys.Fs.write_all(fd, "${flick.core.encode_args(args)}\n")?
+        read_line(fd)?
+    } catch { std.sys.IoError { kind, .. } => fail flick.sys.Error { msg: "no answer from the daemon: $kind" } }
+}
+
+/// Up to the first newline or the end.
+priv fn read_line(fd: std.os.Fd) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.new()
+    while b.len() < MAX_LINE && std.sys.Fs.read_some(fd, mut b)? > 0 {
+        if b.view_of()[b.len() - 1..b.len()][0] == '\n' { b.truncate(b.len() - 1); break }
+    }
+    std.text.from_utf8_lossy(b)
+}
+
+priv const MAX_LINE: u64 = 1 << 20
+
+/// Take the socket over. A file left behind by a daemon that was killed has nobody listening.
+priv fn listen(d: flick.sys.Dirs) -> std.os.Fd needs { std.sys.Unix, std.sys.Fs } fails { std.sys.IoError } {
+    let _ = (try std.sys.Fs.remove(d.socket())).ok()
+    std.sys.Fs.make_dir_all(d.cache)?
+    std.sys.Unix.listen_with_mode(d.socket(), 16, 0o600)?
+}
+
+/// Commands are quick, so one at a time is enough.
+priv fn run_ipc(move job: IpcJob) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let IpcJob { listener, dirs, out } = move job
+    while (try std.sys.Net.accept(listener)) is .Ok(fd) {
+        let line = read_line(fd) ?? ""
+        if !line.is_empty() { let _ = (try std.sys.Fs.write_all(fd, "${answer(line, out)}\n")).ok() }
+        std.sys.Fs.close_quiet(move fd)
+    }
+    dirs.log("ipc: stopped listening")
+    std.sys.Fs.close_quiet(move listener)
+    out.close()
+}
+
+priv fn answer(line: str, out: Outbox) -> str needs { std.sys.Fs } {
+    let args = match flick.core.decode_args(line) { .Ok(a) => a.clone(), .Err(e) => return "err $e" }
+    let cmd = match flick.core.parse_command(args) { .Ok(c) => c.clone(), .Err(e) => return "err $e" }
+    let back = std.sync.Channel.new<str>(1)
+    out.send(.Command { cmd, answer: back.sink() })
+    let r = back.recv() ?? "err shutting down"
+    std.sync.Channel.release(move back)
+    r
+}

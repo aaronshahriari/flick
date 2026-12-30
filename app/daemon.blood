@@ -1,0 +1,334 @@
+/// The running launcher: the main loop, which owns the window and the state, and the threads that
+/// feed it. Each thread puts an event on the channel and writes a byte that wakes the window.
+namespace flick
+
+pub linear enum Event {
+    Reply { r: flick.lua.Reply }
+    /// From the command line, with where its answer goes.
+    Command { cmd: flick.core.Command, answer: std.sync.Sink<str> }
+    ConfigChanged
+    Image { key: str, image: Option<image.Image> }
+}
+
+/// A thread's way to the main loop.
+pub linear struct Outbox { priv sink: std.sync.Sink<Event>, priv wake: std.os.Fd }
+
+pub fn Outbox.send(o: Outbox, move e: Event) needs { std.sys.Fs } {
+    match o.sink.try_send(move e) {
+        // A full socket already has a wake-up waiting in it.
+        .Ok(_) => { let _ = (try std.sys.Fs.write_all(o.wake, "!")).ok() }
+        .Err(.Full { item }) | .Err(.Closed { item }) => drop_event(move item)
+    }
+}
+
+pub fn Outbox.close(move o: Outbox) needs { std.sys.Fs } {
+    let Outbox { sink, wake } = move o
+    std.sync.Sink.release(move sink)
+    std.sys.Fs.close_quiet(move wake)
+}
+
+priv fn drop_event(move e: Event) {
+    match move e { .Command { answer, .. } => std.sync.Sink.release(move answer), .Reply { .. } | .ConfigChanged | .Image { .. } => () }
+}
+
+/// The reading end of one thread's wake-ups.
+priv linear struct Wake { fd: std.os.Fd, watch: ui.FdWake }
+
+priv fn outbox(events: std.sync.Channel<Event>, win: Window, mut wakes: Vec<Wake>) -> Outbox needs { std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Stdio, ui.WindowHost } {
+    if (try std.sys.Unix.pair_nonblocking()) is .Ok((read, write)) {
+        if win.sh.watch_fd(read.borrow().raw_fd()) is .Some(watch) {
+            wakes.push_linear(Wake { fd: move read, watch })
+            return Outbox { sink: events.sink(), wake: move write }
+        }
+        std.sys.Fs.close_quiet(move read)
+        std.sys.Fs.close_quiet(move write)
+    }
+    give_up("can't make a socket pair")
+    outbox(events, win, mut wakes)
+}
+
+/// Start-up can't go on. Doesn't return; what follows a call only satisfies the checker.
+priv fn give_up(why: str) needs { std.sys.Process, std.sys.Stdio } {
+    std.sys.Stdio.eprintln("${flick.sys.NAME}: $why")
+    std.sys.Process.exit(1)
+}
+
+// ---- threads ----
+
+priv linear struct LuaJob { requests: std.sync.Channel<flick.lua.Request>, out: Outbox, dirs: flick.sys.Dirs, wayland: bool }
+
+/// Answers requests in order. Of queued-up queries and previews only the newest matter.
+priv fn run_lua(move job: LuaJob) needs { flick.lua.Shim, std.sys.Fs, std.sys.Process, std.sys.Threads, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
+    let LuaJob { requests, out, dirs, wayland } = move job
+    let rt = flick.lua.Runtime.new(dirs, wayland)
+    let batch: Vec<flick.lua.Request> = []
+    while (try requests.recv()) is .Ok(first) {
+        batch.push(first.clone())
+        let _ = requests.drain(mut batch)
+        for i in 0..batch.len() {
+            if superseded(batch, i) { continue }
+            out.send(.Reply { r: rt.handle(batch[i]) })
+        }
+        batch.clear()
+    }
+    flick.lua.Runtime.close(move rt)
+    out.close()
+    std.sync.Channel.release(move requests)
+}
+
+priv fn superseded(batch: Vec<flick.lua.Request>, i: u64) -> bool {
+    for j in i + 1..batch.len() {
+        if batch[i] is .Query { .. } && batch[j] is .Query { .. } { return true }
+        if batch[i] is .Preview { item: .Some(_), .. } && batch[j] is .Preview { item: .Some(_), .. } { return true }
+    }
+    false
+}
+
+priv linear struct ImageWork { jobs: std.sync.Channel<ImageJob>, out: Outbox }
+
+priv fn run_images(move w: ImageWork) needs { std.sys.Fs } {
+    let ImageWork { jobs, out } = move w
+    while (try jobs.recv()) is .Ok(j) { out.send(.Image { key: j.key.clone(), image: load_image(j) }) }
+    out.close()
+    std.sync.Channel.release(move jobs)
+}
+
+/// Decoded and scaled to fit the job's box, whole and with its shape kept.
+priv fn load_image(j: ImageJob) -> Option<image.Image> needs { std.sys.Fs } {
+    let .Some(bytes) = flick.sys.read_file(j.path) else { return .None }
+    let .Ok(full) = try image.decode(bytes, image.Caps.default()) else { return .None }
+    if full.w == 0 || full.h == 0 || j.w == 0 || j.h == 0 { return .None }
+    let by = std.num.min(j.w.to_f32() / full.w.to_f32(), j.h.to_f32() / full.h.to_f32())
+    let (w, h) = (std.num.max((full.w.to_f32() * by).to_u32(), 1), std.num.max((full.h.to_f32() * by).to_u32(), 1))
+    if w == full.w && h == full.h { return .Some(full.clone()) }
+    (try image.resize(full, w, h)).ok()
+}
+
+priv linear struct WatchJob { dir: str, out: Outbox }
+
+/// Checks the config folder twice a second; saved changes reload by themselves.
+priv fn run_watch(move w: WatchJob) needs { std.sys.Fs, std.sys.Clock } {
+    let WatchJob { dir, out } = move w
+    let last = stamp(dir, 0)
+    while true {
+        std.sys.Clock.sleep(std.time.millis(500))
+        let now = stamp(dir, 0)
+        if now != last { out.send(.ConfigChanged); last = now }
+    }
+    out.close()
+}
+
+/// A number that changes when a .lua file in the folder is added, removed or saved.
+priv fn stamp(dir: str, depth: u64) -> u64 needs { std.sys.Fs } {
+    let sum: u64 = 0
+    if (try std.sys.Fs.list(dir)) is .Ok(entries) {
+        for e in entries {
+            let p = std.path.join(dir, e.name)
+            let .Ok(st) = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(p)) else { continue }
+            if st.kind is .Dir { if depth < 3 { sum = sum.wrapping_add(stamp(p, depth + 1)) } }
+            else if e.name.ends_with(".lua") { sum = sum.wrapping_add(std.hash.xxh64("$p ${st.modified.ns}", 0)) }
+        }
+    }
+    sum
+}
+
+// ---- the main loop ----
+
+priv linear struct App {
+    l: Launcher
+    win: Window
+    lua: std.sync.Sink<flick.lua.Request>
+    images: std.sync.Sink<ImageJob>
+    dirs: flick.sys.Dirs
+    dirty: bool
+    /// When keyboard focus went, or 0 while we have it.
+    blurred_ns: u64
+    quit: bool
+    /// The pointer moved since the panel opened: until then a row under it isn't selected.
+    pointer: Option<(f32, f32)>
+    warned_hotkeys: bool
+    /// When the command that opened the panel came in, to log how long the first frame took.
+    opened_ns: u64
+}
+
+priv fn now_ns() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() }
+
+/// Run until `flick quit`. Gives the exit status.
+pub fn daemon(dirs: flick.sys.Dirs) -> u8 needs { ui.WindowHost, ui.WaylandHost, flick.lua.Shim, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Unix, std.sys.Threads } {
+    if is_running(dirs) { std.sys.Stdio.eprintln("${flick.sys.NAME}: already running"); return 1 }
+    dirs.log("starting, config ${dirs.config}")
+    let started = now_ns()
+    let .Some(win) = Window.open(true) else { dirs.log("can't open a window"); return 1 }
+    match try listen(dirs) {
+        .Ok(fd) => { serve(dirs, move win, move fd, started); 0 }
+        .Err(e) => { dirs.log("can't listen on ${dirs.socket()}: ${e.kind}"); 1 }
+    }
+}
+
+priv fn serve(dirs: flick.sys.Dirs, move win: Window, move listener: std.os.Fd, started: u64) needs { ui.WindowHost, ui.WaylandHost, flick.lua.Shim, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Unix, std.sys.Threads } {
+    let events = std.sync.Channel.unbounded<Event>()
+    let wakes = Vec.new_linear<Wake>()
+    let threads = Vec.new_linear<std.sys.Thread<()>>()
+    let requests = std.sync.Channel.unbounded<flick.lua.Request>()
+    let jobs = std.sync.Channel.unbounded<ImageJob>()
+    let app = App {
+        l: Launcher.new(), win: move win, lua: requests.sink(), images: jobs.sink()
+        dirs: dirs.clone(), dirty: false, blurred_ns: 0, quit: false, pointer: .None, warned_hotkeys: false, opened_ns: 0
+    }
+    start(mut threads, "lua", LuaJob { requests: move requests, out: outbox(events, app.win, mut wakes), dirs: dirs.clone(), wayland: std.sys.Env.var("WAYLAND_DISPLAY") is .Some(_) }, { move j => run_lua(move j) })
+    start(mut threads, "images", ImageWork { jobs: move jobs, out: outbox(events, app.win, mut wakes) }, { move j => run_images(move j) })
+    start(mut threads, "watch", WatchJob { dir: dirs.config_dir(), out: outbox(events, app.win, mut wakes) }, { move j => run_watch(move j) })
+    start(mut threads, "ipc", IpcJob { listener: move listener, dirs: dirs.clone(), out: outbox(events, app.win, mut wakes) }, { move j => run_ipc(move j) })
+    if hyprland_events() is .Some(events) { start(mut threads, "hyprland", HyprlandJob { events: move events, dirs: dirs.clone() }, { move j => run_hyprland(move j) }) }
+    app.l.reload()
+    app.run_effects()
+    dirs.log("ready in ${(now_ns() - started) / 1_000_000} ms")
+
+    let ev: [ui.engine.HostEvent; 64] = [ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 }; 64]
+    while !app.quit {
+        let n = app.win.sh.poll_window(if app.blurred_ns != 0 { REFOCUS_MS } else { IDLE_MS }, mut ev, mut app.win.ui, ui.OutlineText {})
+        for i in 0..n { app.host_event(ev[i]) }
+        if app.blurred_ns != 0 && now_ns() - app.blurred_ns >= REFOCUS_MS * 1_000_000 { app.blurred_ns = 0; app.l.hide() }
+        for w in wakes { w.clear() }
+        while events.try_recv() is .Ok(e) { app.event(move e) }
+        app.run_effects()
+        app.draw()
+    }
+    let _ = (try std.sys.Fs.remove(dirs.socket())).ok()
+    dirs.log("quit")
+    // The threads are waiting for things that won't come; ending the process ends them.
+    std.sys.Process.exit(0)
+    threads.drain_with { move t => std.sys.Thread.join(move t) }
+    wakes.drain_with { move w => { let Wake { fd, .. } = move w; std.sys.Fs.close_quiet(move fd) } }
+    let App { lua, images, .. } = move app
+    std.sync.Sink.release(move lua)
+    std.sync.Sink.release(move images)
+    std.sync.Channel.close_drain(move events) { move e => drop_event(move e) }
+}
+
+/// Nothing needs a timer, so wait for as long as the host allows.
+priv const IDLE_MS: u64 = 3_600_000
+
+/// Losing focus hides the panel, but a compositor may take it away and give it straight back: when
+/// the surface appears, or a keyboard comes or goes.
+priv const REFOCUS_MS: u64 = 60
+
+priv fn Wake.clear(w: Wake) needs { std.sys.Fs, ui.WindowHost } {
+    let b = std.bytes.Bytes.new()
+    let _ = (try std.sys.Fs.read_some(w.fd, mut b)).ok()
+    let _ = w.watch.rearm()
+}
+
+priv fn App.event(mut a: App, move e: Event) needs { ui.WindowHost, std.sys.Clock } {
+    let now = now_ns()
+    match move e {
+        .Reply { r } => {
+            let loaded = r is .Load { .. }
+            a.l.reply(move r, now)
+            // While nobody waits: the first open then only has to draw.
+            if loaded { a.win.use_fonts(a.l.theme()) }
+        }
+        .Command { cmd, answer } => {
+            if cmd is .Open { .. } | .Toggle { .. } { a.opened_ns = now }
+            let _ = answer.try_send(a.l.command(cmd, now))
+            std.sync.Sink.release(move answer)
+        }
+        .ConfigChanged => { a.l.effects.push(.Log("config changed, reloading")); a.l.reload() }
+        .Image { key, image } => a.win.add_image(key, image)
+    }
+    a.dirty = true
+}
+
+priv fn App.host_event(mut a: App, ev: ui.engine.HostEvent) needs { ui.WindowHost, std.sys.Clock } {
+    let now = now_ns()
+    let (x, y) = (ev.a.to_f32() / 16.0 - a.win.scene.x, ev.b.to_f32() / 16.0 - a.win.scene.y)
+    let mouse = if a.l.picker is .Some(p) { p.mouse } else { false }
+    if ev.kind == ui.engine.EV_RESIZE {
+        a.win.resize(ev.a.to_f32() / 16.0, ev.b.to_f32() / 16.0)
+    } else if ev.kind == ui.engine.EV_KEY || ev.kind == ui.engine.EV_TEXT {
+        if key_of(ev) is .Some((key, text)) { a.l.key(key, text, now) }
+    } else if ev.kind == ui.engine.EV_QUIT {
+        // The host's Ctrl+Q, which is the config's to use.
+        a.l.key("ctrl-q", "", now)
+    } else if ev.kind == ui.engine.EV_BLUR || ev.kind == ui.engine.EV_FOCUS {
+        a.blurred_ns = if ev.kind == ui.engine.EV_BLUR { now } else { 0 }
+        return
+    } else if ev.kind == ui.engine.EV_MOVE {
+        let moved = if a.pointer is .Some((px, py)) { std.f32.abs(px - x) + std.f32.abs(py - y) > 1.0 } else { false }
+        let first = a.pointer is .None
+        if first || moved { a.pointer = .Some((x, y)) }
+        if !mouse || !moved { return }
+        if row_at(a.l, a.win.scene.frame, x, y) is .Some(i) { if i != a.l.selected { a.l.select(i) } else { return } } else { return }
+    } else if ev.kind == ui.engine.EV_DOWN {
+        let f = a.win.scene.frame
+        if !(Area { w: f.w, h: f.h }).has(x, y) {
+            let closes = if a.l.picker is .Some(p) { p.click_outside } else { true }
+            if closes { a.l.hide() }
+        } else if mouse && row_at(a.l, f, x, y) is .Some(i) {
+            a.l.select(i)
+            a.l.key("enter", "", now)
+        }
+    } else if ev.kind == ui.engine.EV_SCROLL {
+        if !mouse { return }
+        let at = a.pointer ?? (0.0, 0.0)
+        let dy = ev.b.to_f32() / 16.0
+        if a.win.scene.frame.pane.has(at.0, at.1) { a.l.pane_y -= dy } else { a.l.list_y -= dy }
+    } else { return }
+    a.dirty = true
+}
+
+/// Carry out what the launcher asked for. Doing one can ask for more.
+priv fn App.run_effects(mut a: App) needs { ui.WindowHost, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let i: u64 = 0
+    while i < a.l.effects.len() {
+        match a.l.effects[i] {
+            .Lua(r) => { let _ = (a.lua.try_send(r.clone())).is_ok() }
+            .Show => {
+                a.pointer = if a.win.visible { a.pointer } else { .None }
+                a.win.show(a.l.theme().blur)
+            }
+            .Hide => a.win.hide()
+            .Quit => a.quit = true
+            .Paste => {
+                let text = a.win.sh.clipboard_read() ?? ""
+                a.l.paste(text, now_ns())
+            }
+            .Hotkeys => a.hotkeys()
+            .Log(msg) => a.dirs.log(msg)
+        }
+        i += 1
+    }
+    a.l.effects.clear()
+}
+
+priv fn App.draw(mut a: App) needs { ui.WindowHost, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if !a.dirty || !a.win.visible { return }
+    a.dirty = false
+    for j in a.win.draw(mut a.l) { let _ = a.images.try_send(j.clone()).is_ok() }
+    if a.opened_ns != 0 {
+        a.dirs.log("first frame ${(now_ns() - a.opened_ns) / 1000} us after the command")
+        a.opened_ns = 0
+    }
+}
+
+/// Wayland apps can't take global keys: the compositor runs `flick toggle` instead.
+priv fn App.hotkeys(mut a: App) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let .Some(c) = a.l.config else { return }
+    if c.hotkeys.is_empty() || a.warned_hotkeys || std.os.macos() { return }
+    a.warned_hotkeys = true
+    let list: Vec<str> = []
+    for h in c.hotkeys { list.push("${h.spec} -> ${h.picker}") }
+    a.dirs.log("hotkey: ignored on Linux (${std.text.join(list, ", ")}); bind `${flick.sys.NAME} toggle <picker>` in your compositor")
+}
+
+/// Start a thread that runs until the process ends.
+priv fn start<A: ?Discard + std.Portable>(mut threads: Vec<std.sys.Thread<()>>, name: str, move arg: A, run: (move A) -> ()) needs { std.sys.Threads, std.sys.Process, std.sys.Stdio } {
+    match std.sys.Thread.spawn(move arg, .{ name: .Some("flick-$name") }, run) {
+        .Ok(t) => threads.push_linear(move t)
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg: back, error } = move e
+            give_up("can't start a thread: ${error.kind}")
+            run(move back)
+        }
+    }
+}

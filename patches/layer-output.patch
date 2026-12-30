@@ -1,0 +1,36 @@
+A hidden panel shown again goes to the output in use then, under its current title. Without this it stays
+on the monitor it first opened on.
+
+--- a/pkg/ui/linux/wayland_linux.c
++++ b/pkg/ui/linux/wayland_linux.c
+@@ -1022,6 +1022,21 @@
+     zwlr_layer_surface_v1_set_keyboard_interactivity(surface, keyboard);
+ }
+ 
++static void app_id_of(const char *title, char *out, size_t cap);
++
++// Hidden and shown again, a panel belongs on the output in use now, under the title it has now.
++// Both are fixed when the role object is made, so make a new one. The surface has no buffer here.
++static bool layer_renew(LinuxShell *s, WaylandRegistry *reg) {
++    zwlr_layer_surface_v1_destroy(reg->surface);
++    app_id_of(s->title, reg->app_id, sizeof(reg->app_id));
++    uint32_t index = reg->request.output;
++    reg->surface = zwlr_layer_shell_v1_get_layer_surface(reg->manager, s->wl_surf,
++        index < s->out_n ? s->wl_out[index] : NULL, reg->request.layer, reg->app_id);
++    if (!reg->surface || zwlr_layer_surface_v1_add_listener(reg->surface, &layer_l, s) < 0) return false;
++    layer_apply(s, reg);
++    return true;
++}
++
+ static void reg_global(void *d, struct wl_registry *reg, uint32_t name, const char *iface, uint32_t ver) {
+     WaylandRegistry *state = d;
+     LinuxShell *s = state->shell;
+@@ -1394,7 +1409,7 @@
+         // Unmapping resets all layer state and hiding destroyed the toplevel. Replay the one or
+         // recreate the other before the empty remap commit.
+         if (!reg) goto fail;
+-        if (reg->surface) layer_apply(s, reg);
++        if (reg->surface) { if (!layer_renew(s, reg)) goto fail; }
+         else if (!create_toplevel(s, reg->app_id)) goto fail;
+         wl_surface_commit(s->wl_surf);
+         for (int i = 0; i < 50 && !s->configured; i++) {

@@ -1,0 +1,255 @@
+/// The one window. On Linux it covers the screen and the panel is drawn inside it; on macOS it's
+/// the size of the panel. It's opened hidden once and shown from then on, so opening the launcher
+/// costs a frame and not GPU start-up.
+namespace flick
+
+@derive(Copy, Eq)
+pub enum NoMsg { Never }
+
+pub struct Uploaded { pub id: ui.ImageId, pub w: f32, pub h: f32 }
+
+/// What `draw` reads.
+pub struct Scene {
+    pub frame: Frame = Frame { w: 0.0, h: 0.0 }
+    pub theme: flick.core.Theme = flick.core.Theme {}
+    /// The panel's corner in the window.
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    /// By `image_key`. None while loading, and when the file isn't an image.
+    pub scale: f32 = 1.0
+    pub images: Map<str, Option<Uploaded>> = Map.new()
+}
+
+pub struct Window {
+    pub sh: ui.Window
+    pub ui: ui.Scene<NoMsg>
+    pub scene: Scene = Scene {}
+    pub pane: Pane = Pane {}
+    pub overlay: bool
+    pub visible: bool = false
+    /// What the registered faces were made from.
+    font: str = ""
+    mono: str = ""
+    /// The window's size, in points.
+    pub w: f32
+    pub h: f32
+    frames: u64 = 0
+}
+
+/// The layer-shell namespace, which Hyprland's layer rules match.
+pub fn title_for(blur: bool) -> str { if blur { "${flick.sys.NAME}-blur" } else { flick.sys.NAME } }
+
+pub fn Window.open(blur: bool) -> Option<Window> needs { ui.WindowHost, ui.WaylandHost } {
+    let sh = ui.Window.open_layer(800.0, 600.0, title_for(blur), .Dark, .FloatingPanel { start_hidden: true }, ui.WaylandOptions {
+        layer: .Some(.Overlay), top: .Some(0), right: .Some(0), bottom: .Some(0), left: .Some(0)
+        exclusive_zone: -1, keyboard: .Exclusive
+    })
+    if !sh.is_open() { return .None }
+    let overlay = sh.uses_layer_shell()
+    .Some(Window { sh: move sh, ui: ui.Scene.new<NoMsg>(800.0, 600.0), overlay, w: 800.0, h: 600.0 })
+}
+
+/// Register the theme's fonts, when they aren't the ones in use.
+pub fn Window.use_fonts(mut w: Window, t: flick.core.Theme) needs { ui.WindowHost } {
+    if w.font == t.font && w.mono == t.mono_font { return }
+    let sans = family(t.font, "sans-serif")
+    let mono = family(t.mono_font, "monospace")
+    for (face, spec, weight) in [
+        (TEXT, sans.clone(), 0u8), (SEMIBOLD, sans.clone(), 2u8), (BOLD, sans.clone(), 3u8)
+        (ITALIC, "$sans:italic", 0u8), (BOLD_ITALIC, "$sans:italic", 3u8), (MONO, mono.clone(), 0u8), (MONO_BOLD, mono.clone(), 3u8)
+    ] { let _ = w.sh.font(face, spec, weight) }
+    w.font = t.font.clone()
+    w.mono = t.mono_font.clone()
+    w.pane = Pane {}
+}
+
+/// The macOS names in the default theme mean "the system's font".
+priv fn family(name: str, system: str) -> str {
+    if !std.os.macos() && (name == ".SystemUIFont" || name == "Menlo") { system.clone() } else { name.clone() }
+}
+
+pub layer HostMeasure(host: u64): Measure needs { ui.WindowHost } {
+    fn width(text: view str, size: f32, face: u8) -> f32 {
+        ui.WindowHost.measure_text(host, text, size, face.to_u64(), "")
+    }
+}
+
+/// Images are decoded at the size they're drawn, so each size is its own.
+pub fn image_key(path: str, w: f32, h: f32, scale: f32) -> str { "${(w * scale).to_u32()}x${(h * scale).to_u32()}:$path" }
+
+pub struct ImageJob { pub key: str, pub path: str, pub w: u32, pub h: u32 }
+
+/// Lay out and draw what the launcher shows. Gives the images it still needs.
+pub fn Window.draw(mut w: Window, mut l: Launcher) -> Vec<ImageJob> needs { ui.WindowHost } {
+    let t = l.theme()
+    w.use_fonts(t)
+    let cfg = if l.picker is .Some(p) { p.window } else { flick.core.WindowCfg {} }
+    let height = if l.picker is .Some(p) { panel_height(p) } else { cfg.height }
+    let (pw, ph) = (std.num.min(cfg.width, w.w), std.num.min(height, w.h))
+    if w.overlay {
+        w.scene.x = std.f32.round((w.w - pw) * cfg.x + cfg.offset_x)
+        w.scene.y = std.f32.round((w.h - ph) * cfg.y + cfg.offset_y)
+    } else { pw = w.w; ph = w.h }
+    provide { HostMeasure(w.sh.host_handle()) } { w.scene.frame = lay_out(mut l, mut w.pane, pw, ph) }
+    w.scene.theme = solid(move t)
+    let jobs = w.wanted_images()
+    w.ui.invalidate()
+    w.flush()
+    jobs
+}
+
+/// Images in the frame that nobody asked for yet. Forgets ones not drawn for a while.
+priv fn Window.wanted_images(mut w: Window) -> Vec<ImageJob> needs { ui.WindowHost } {
+    w.frames += 1
+    let jobs: Vec<ImageJob> = []
+    for layer in w.scene.frame.layers {
+        for p in layer.pictures {
+            let key = image_key(p.path, p.w, p.h, w.scene.scale)
+            if w.scene.images.contains(key) { continue }
+            w.scene.images.insert(key.clone(), .None)
+            jobs.push(ImageJob { key: move key, path: p.path.clone(), w: (p.w * w.scene.scale).to_u32(), h: (p.h * w.scene.scale).to_u32() })
+        }
+    }
+    if w.scene.images.len() > KEEP_IMAGES && jobs.is_empty() { w.forget_images() }
+    jobs
+}
+
+priv const KEEP_IMAGES: u64 = 400
+
+priv fn Window.forget_images(mut w: Window) needs { ui.WindowHost } {
+    let drawn: Set<str> = Set.new()
+    for layer in w.scene.frame.layers { for p in layer.pictures { let _ = drawn.insert(image_key(p.path, p.w, p.h, w.scene.scale)) } }
+    let keep: Map<str, Option<Uploaded>> = Map.new()
+    let old = std.mem.replace(mut w.scene.images, Map.new())
+    for (key, image) in old.into_entries() {
+        if drawn.contains(key) { keep.insert(key.clone(), image.clone()); continue }
+        if image is .Some(u) { w.sh.release_image(u.id) }
+    }
+    w.scene.images = move keep
+}
+
+pub fn Window.add_image(mut w: Window, key: str, img: Option<image.Image>) needs { ui.WindowHost } {
+    let .Some(i) = img else { return }
+    let id = w.sh.upload_image(i.pixels, i.w.to_u64(), i.h.to_u64())
+    if id.is_none() { return }
+    w.scene.images.insert(key.clone(), .Some(Uploaded { id, w: i.w.to_f32() / w.scene.scale, h: i.h.to_f32() / w.scene.scale }))
+}
+
+/// Draw the scene as it is.
+pub fn Window.flush(mut w: Window) needs { ui.WindowHost } {
+    if !w.visible { return }
+    let kind = w.ui.step_host_with(w.scene, mut w.sh, paint)
+    let _ = w.sh.present(mut w.ui, kind, false)
+}
+
+pub fn Window.show(mut w: Window, blur: bool) needs { ui.WindowHost } {
+    if w.visible { return }
+    let _ = w.sh.set_title(title_for(blur))
+    w.sh.set_visible(true)
+    w.visible = true
+}
+
+pub fn Window.hide(mut w: Window) needs { ui.WindowHost } {
+    if !w.visible { return }
+    w.visible = false
+    w.sh.set_visible(false)
+}
+
+pub fn Window.resize(mut w: Window, width: f32, height: f32) needs { ui.WindowHost } {
+    w.w = width
+    w.h = height
+    if w.sh.window_display() is .Some(d) { w.scene.scale = std.num.max(d.scale, 1.0) }
+    w.ui.input_with(mut w.scene, .Resize { width, height }, paint, { _s, move _m, move c => move c })
+}
+
+priv fn color(c: flick.core.Rgba) -> ui.Color { ui.Color.srgb(c.r, c.g, c.b, c.a.to_f32() / 255.0) }
+
+priv fn paint(s: Scene, mut v: ui.View<NoMsg>) {
+    let t = s.theme
+    let screen = v.style(ui.Style { bg: if t.scrim.a > 0 { .Some(color(t.scrim)) } else { .None } })
+    let panel = v.style(ui.Style { bg: .Some(color(t.background)), radius: t.radius, clip_children: true })
+    let cut = v.style(ui.Style { clip_children: true })
+    let f = s.frame
+    v.stack("screen", ui.Box { w: .Fill, h: .Fill, style: screen, pad: ui.Insets { left: s.x, top: s.y } }) { mut v =>
+        v.stack("panel", ui.Box { w: .Fixed(f.w), h: .Fixed(f.h), style: panel }) { mut v =>
+            for i in 0..f.layers.len() {
+                let l = f.layers[i]
+                v.stack_ix(i, ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: l.x, top: l.y } }) { mut v =>
+                    v.stack("in", ui.Box { w: .Fixed(l.w), h: .Fixed(l.h), style: cut }) { mut v => paint_layer(s, l, mut v) }
+                }
+            }
+            // Last, so nothing in the panel covers its edge.
+            v.stack("edge", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                if t.border_width > 0.0 {
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y: 0.0, w: f.w, h: f.h }, fill: ui.Color.clear(), radius: t.radius, border_w: t.border_width, border_color: color(t.border) })
+                }
+            }
+        }
+    }
+}
+
+priv fn paint_layer(s: Scene, l: Layer, mut v: ui.View<NoMsg>) {
+    for q in l.quads {
+        let _ = v.paint_rect(ui.PaintRect {
+            at: ui.Rect { x: q.x, y: q.y, w: q.w, h: q.h }, radius: q.radius, border_w: q.border_w
+            fill: if q.fill is .Some(c) { color(c) } else { ui.Color.clear() }
+            border_color: if q.border is .Some(c) { color(c) } else { ui.Color.clear() }
+        })
+    }
+    for x in l.texts {
+        // A run taller than two lines would wrap, so centre a shorter one.
+        let h = std.num.min(x.h, x.size * 2.0)
+        let _ = v.paint_text(x.text, ui.PaintText {
+            at: ui.Rect { x: x.x, y: x.y + (x.h - h) / 2.0, w: x.w, h }, color: color(x.color)
+            font: ui.Font { size_pt: x.size, face: x.face, explicit_face: true }
+        })
+    }
+    for i in 0..l.pictures.len() {
+        let p = l.pictures[i]
+        let .Some(hit) = s.images.get_view(image_key(p.path, p.w, p.h, s.scale)) else { continue }
+        let .Some(u) = hit else { continue }
+        let at = ui.Insets { left: p.x + (p.w - u.w) / 2.0, top: p.y + (p.h - u.h) / 2.0 }
+        let round = v.style(ui.Style { radius: p.radius })
+        v.stack_ix(i, ui.Box { w: .Fill, h: .Fill, pad: at }) { mut v => v.image_styled("i", ui.Size { w: u.w, h: u.h }, u.id, round) }
+    }
+}
+
+/// A key press as the config names it, and the text it types ("" for none).
+pub fn key_of(ev: ui.engine.HostEvent) -> Option<(str, str)> {
+    // Linux hosts report Ctrl as bit 0 and Super as bit 3; macOS has Cmd and Ctrl there.
+    let (low, high) = ((ev.mods & 1) != 0, (ev.mods & 8) != 0)
+    let (cmd, ctrl) = if std.os.macos() { (low, high) } else { (high, low) }
+    let (shift, alt) = ((ev.mods & 2) != 0, (ev.mods & 4) != 0)
+    let code: u32 = if ev.kind == ui.engine.EV_KEY { ev.a.to_u32() } else if ev.kind == ui.engine.EV_TEXT { ev.b.to_u32() } else { return .None }
+    let typed = ev.kind == ui.engine.EV_TEXT
+    let name = named_key(code) ?? std.text.from_scalar(code).lower()
+    let text = if ctrl || cmd { "" } else if typed { std.text.from_scalar(code) } else if code == 32 { " " } else { "" }
+    let key = ""
+    if ctrl { key.push("ctrl-") }
+    if alt { key.push("alt-") }
+    if cmd { key.push("cmd-") }
+    // A typed character already has its shift in it ("A", "?"), except with another modifier.
+    if shift && !(typed && !ctrl && !alt && !cmd) { key.push("shift-") }
+    key.push(name)
+    .Some((key, text))
+}
+
+priv fn named_key(code: u32) -> Option<str> {
+    match code {
+        9 => .Some("tab")
+        13 | 3 => .Some("enter")
+        27 => .Some("escape")
+        32 => .Some("space")
+        8 | 127 => .Some("backspace")
+        0xF700 => .Some("up")
+        0xF701 => .Some("down")
+        0xF702 => .Some("left")
+        0xF703 => .Some("right")
+        0xF728 => .Some("delete")
+        0xF729 => .Some("home")
+        0xF72B => .Some("end")
+        0xF72C => .Some("pageup")
+        0xF72D => .Some("pagedown")
+        _ => if code >= 0xF704 && code <= 0xF70F { .Some("f${code - 0xF703}") } else { .None }
+    }
+}

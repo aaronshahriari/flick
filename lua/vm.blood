@@ -5,7 +5,8 @@ namespace flick.lua
 @repr(transparent) @derive(Copy)
 priv struct Vm { priv raw: u64 }
 
-pub extern service Shim {
+/// Each VM has its own state and the C keeps none besides, so any one thread may use a VM.
+pub shareable extern service Shim {
     priv fn create() -> Option<Vm> = "fl_new"
     priv fn close(vm: Vm) = "fl_close"
     priv fn call(vm: Vm, op: [u8], args: [u8], host: ([u8], [u8], std.ffi.Ctx) -> i32, ctx: std.ffi.Ctx) -> i32 = "fl_call"
@@ -41,11 +42,12 @@ pub linear struct Runtime {
     priv out: std.bytes.Bytes
 }
 
-pub fn Runtime.new(dirs: flick.sys.Dirs) -> Runtime needs { std.sys.Env } {
+/// `wayland` picks the clipboard tools.
+pub fn Runtime.new(dirs: flick.sys.Dirs, wayland: bool) -> Runtime {
     Runtime {
         vm: .None, next_version: 1
         args: std.bytes.Bytes.new(), out: std.bytes.Bytes.new()
-        host: Host { dirs: dirs.clone(), wayland: std.sys.Env.var("WAYLAND_DISPLAY") is .Some(_), children: flick.sys.Children.new() }
+        host: Host { dirs: dirs.clone(), wayland, children: flick.sys.Children.new() }
     }
 }
 

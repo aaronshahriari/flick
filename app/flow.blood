@@ -1,0 +1,236 @@
+/// Breaking text into lines, and laying out a preview, with nothing but text widths to go on.
+namespace flick
+
+/// How wide text is, in points. The window measures with its fonts; tests with a fixed width.
+pub service Measure { fn width(text: view str, size: f32, face: u8) -> f32 }
+
+// The faces the window registers: the theme's font and mono font.
+pub const TEXT: u8 = 16
+pub const SEMIBOLD: u8 = 17
+pub const BOLD: u8 = 18
+pub const ITALIC: u8 = 19
+pub const BOLD_ITALIC: u8 = 20
+pub const MONO: u8 = 21
+pub const MONO_BOLD: u8 = 22
+
+pub struct Quad {
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+    pub fill: Option<flick.core.Rgba> = .None
+    pub radius: f32 = 0.0
+    pub border: Option<flick.core.Rgba> = .None
+    pub border_w: f32 = 0.0
+}
+
+/// One line, centred in its height and cut with "…" at its width.
+pub struct Text {
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+    pub text: str
+    pub size: f32
+    pub face: u8
+    pub color: flick.core.Rgba
+}
+
+pub struct Picture { pub x: f32, pub y: f32, pub w: f32, pub h: f32, pub path: str, pub radius: f32 = 0.0 }
+
+/// Part of the panel. What's inside is placed from its corner and cut at its edges.
+pub struct Layer {
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+    pub quads: Vec<Quad> = []
+    pub texts: Vec<Text> = []
+    pub pictures: Vec<Picture> = []
+}
+
+/// Text with a style: a stretch of a line that's drawn in one go.
+@derive(Copy)
+pub struct Piece { pub start: u64, pub end: u64, pub x: f32, pub w: f32, pub face: u8, pub code: bool }
+
+pub struct Line { pub pieces: Vec<Piece> = [], pub start: u64, pub end: u64, pub w: f32 = 0.0 }
+
+priv fn face_of(r: flick.core.Run, bold: bool) -> u8 {
+    let b = r.bold || bold
+    if r.code { if b { MONO_BOLD } else { MONO } }
+    else if r.italic { if b { BOLD_ITALIC } else { ITALIC } }
+    else if b { BOLD } else { TEXT }
+}
+
+/// Room for rounding, so a line that just fits isn't cut with "…".
+priv const SLACK: f32 = 1.0
+
+/// Break at spaces, and inside a word only when it's wider than the line. `runs` cover `text`.
+pub fn wrap(text: str, runs: [flick.core.Run], bold: bool, size: f32, width: f32) -> Vec<Line> needs { Measure } {
+    let out: Vec<Line> = []
+    let line = Line { start: 0, end: 0 }
+    let at: u64 = 0
+    let run: u64 = 0
+    let run_end: u64 = if runs.len > 0 { runs[0].len } else { text.len() }
+    while at < text.len() {
+        while at >= run_end && run + 1 < runs.len { run += 1; run_end += runs[run].len }
+        if text.byte(at) == '\n' {
+            line.end = at
+            out.push(move line)
+            at += 1
+            line = Line { start: at, end: at }
+            continue
+        }
+        let style = if runs.len > 0 { runs[run] } else { flick.core.Run { len: text.len() } }
+        let face = face_of(style, bold)
+        // A word, or the spaces after one, within one run.
+        let space = text.byte(at) == ' '
+        let end = at + 1
+        while end < text.len() && end < run_end && text.byte(end) != '\n' && (text.byte(end) == ' ') == space { end += 1 }
+        let w = Measure.width(text[at..end], size, face)
+        if !space && line.w + w > width && line.w > 0.0 {
+            line.end = at
+            out.push(move line)
+            line = Line { start: at, end: at }
+        }
+        while !space && w > width && end - at > 1 {
+            // Halve towards the longest part that fits.
+            let (lo, hi) = (flick.core.next_boundary(text, at), end)
+            while lo < hi {
+                let mid = flick.core.next_boundary(text, text.floor_char_boundary((lo + hi) / 2))
+                if mid > hi { break }
+                if Measure.width(text[at..mid], size, face) <= width { lo = mid } else { hi = flick.core.prev_boundary(text, mid) }
+            }
+            if lo >= end { break }
+            push_piece(mut line, at, lo, Measure.width(text[at..lo], size, face), face, style.code)
+            out.push(move line)
+            at = lo
+            line = Line { start: at, end: at }
+            w = Measure.width(text[at..end], size, face)
+        }
+        push_piece(mut line, at, end, w, face, style.code)
+        at = end
+    }
+    line.end = text.len()
+    out.push(move line)
+    out
+}
+
+priv fn push_piece(mut line: Line, start: u64, end: u64, w: f32, face: u8, code: bool) {
+    let n = line.pieces.len()
+    if n > 0 && line.pieces[n - 1].face == face && line.pieces[n - 1].code == code && line.pieces[n - 1].end == start {
+        line.pieces[n - 1].end = end
+        line.pieces[n - 1].w += w
+    } else {
+        line.pieces.push(Piece { start, end, x: line.w, w, face, code })
+    }
+    line.w += w
+    line.end = end
+}
+
+/// Where byte `at` of the text is on its line, in points from the line's start.
+pub fn x_of(text: str, line: Line, at: u64, size: f32) -> f32 needs { Measure } {
+    for p in line.pieces {
+        if at >= p.start && at < p.end { return p.x + Measure.width(text[p.start..at], size, p.face) }
+    }
+    line.w
+}
+
+/// The line byte `at` is on.
+pub fn line_of(lines: Vec<Line>, at: u64) -> u64 {
+    let i = lines.len() - 1
+    while i > 0 && lines[i].start > at { i -= 1 }
+    i
+}
+
+/// A pane's content laid out for one width: its quads and texts from the top, and its height.
+pub struct Doc {
+    pub height: f32 = 0.0
+    pub body: Layer
+}
+
+/// GPUI's line height, which existing themes were made with.
+priv const LEADING: f32 = 1.618
+priv const INDENT: f32 = 18.0
+
+priv fn Doc.gap(mut d: Doc, g: f32) { if d.height > 0.0 { d.height += g } }
+
+priv fn Doc.lines(mut d: Doc, text: str, runs: [flick.core.Run], bold: bool, x: f32, size: f32, leading: f32, color: flick.core.Rgba, code_fill: flick.core.Rgba) needs { Measure } {
+    let lh = size * leading
+    for line in wrap(text, runs, bold, size, d.body.w - x) {
+        for p in line.pieces {
+            if p.code { d.body.quads.push(Quad { x: x + p.x, y: d.height + (lh - size * 1.3) / 2.0, w: p.w, h: size * 1.3, fill: .Some(code_fill), radius: 3.0 }) }
+            d.body.texts.push(Text { x: x + p.x, y: d.height, w: p.w + SLACK, h: lh, text: text[p.start..p.end].clone(), size, face: p.face, color })
+        }
+        d.height += lh
+    }
+}
+
+pub fn lay_out_preview(s: Shown, t: flick.core.Theme, width: f32) -> Doc needs { Measure } {
+    let d = Doc { body: Layer { x: 0.0, y: 0.0, w: std.num.max(width, 1.0), h: 0.0 } }
+    let gap = t.preview_gap
+    if s.p.image is .Some(path) {
+        let h = width * t.image_ratio
+        d.body.pictures.push(Picture { x: 0.0, y: 0.0, w: width, h, path: path.clone(), radius: t.image_radius })
+        d.height += h
+    }
+    if s.p.title is .Some(title) {
+        d.gap(gap)
+        d.lines(title, [flick.core.Run { len: title.len() }], true, 0.0, t.font_size, LEADING, t.foreground, t.selection)
+    }
+    if s.p.markdown is .Some(_) {
+        for b in s.blocks { d.gap(gap); d.block(b, t) }
+    } else if s.p.text is .Some(body) {
+        d.gap(gap)
+        let size = t.preview_font_size ?? (t.font_size - 1.0)
+        // Mono text isn't inline code: no fill behind it.
+        let n = d.body.quads.len()
+        d.lines(body.replace("\t", "    "), [flick.core.Run { len: std.u64.MAX, code: s.p.mono }], false, 0.0, size, LEADING, t.foreground, t.selection)
+        d.body.quads.truncate(n)
+    }
+    let small = t.font_size - 2.0
+    for m in s.p.meta {
+        d.gap(gap)
+        let kw = std.num.min(Measure.width(m.key, small, TEXT), width / 2.0)
+        d.body.texts.push(Text { x: 0.0, y: d.height, w: kw + SLACK, h: small * LEADING, text: m.key.clone(), size: small, face: TEXT, color: t.muted })
+        d.lines(m.value, [flick.core.Run { len: m.value.len() }], false, kw + gap, small, LEADING, t.foreground, t.selection)
+    }
+    d.body.h = d.height
+    d
+}
+
+priv fn Doc.block(mut d: Doc, b: flick.core.Block, t: flick.core.Theme) needs { Measure } {
+    match b {
+        .Text { kind, text, runs, indent, quote } => {
+            let x = indent.to_f32() * INDENT
+            let (size, bold) = match kind {
+                .Heading { level } => { d.height += 4.0; (t.font_size * match level { 1 => 1.4f32, 2 => 1.25f32, 3 => 1.1f32, _ => 1.0f32 }, true) }
+                .Paragraph => (t.font_size, false)
+            }
+            let from = d.height
+            d.lines(text, runs, bold, if quote { x + 12.0 } else { x }, size, LEADING, if quote { t.muted } else { t.foreground }, t.selection)
+            if quote { d.body.quads.push(Quad { x: 0.0, y: from, w: 2.0, h: d.height - from, fill: .Some(t.border) }) }
+        }
+        .Code { text, indent } => {
+            let x = indent.to_f32() * INDENT
+            let at = d.body.quads.len()
+            let from = d.height
+            d.body.quads.push(Quad { x, y: from, w: d.body.w - x, h: 0.0, fill: .Some(t.selection), radius: 6.0 })
+            d.height += 8.0
+            let size = t.preview_font_size ?? (t.font_size - 1.0)
+            // Lines wrap 8 points before the box's edge.
+            let full = d.body.w
+            d.body.w -= 8.0
+            d.lines(text, [flick.core.Run { len: std.u64.MAX, code: true }], false, x + 8.0, size, 1.4, t.foreground, t.selection)
+            d.body.w = full
+            d.body.quads.truncate(at + 1)
+            d.height += 8.0
+            d.body.quads[at].h = d.height - from
+        }
+        .Rule => {
+            d.height += 4.0
+            d.body.quads.push(Quad { x: 0.0, y: d.height, w: d.body.w, h: 1.0, fill: .Some(t.border) })
+            d.height += 5.0
+        }
+    }
+}

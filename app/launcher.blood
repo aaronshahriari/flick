@@ -1,0 +1,596 @@
+/// Everything the launcher knows and decides. No window, threads or Lua here: updates change the
+/// state and queue `Effect`s, which the main loop carries out.
+namespace flick
+
+@derive(Copy, Eq, Show)
+pub enum RowRef {
+    Source { source: u32, index: u32 }
+    Dynamic { index: u32 }
+}
+
+pub enum Effect {
+    Lua(flick.lua.Request)
+    /// The window should be up, showing the current picker.
+    Show
+    Hide
+    Quit
+    /// Read the clipboard and call `paste`.
+    Paste
+    /// Register the config's global hotkeys.
+    Hotkeys
+    Log(str)
+}
+
+pub struct SourceData {
+    pub items: Vec<flick.core.Item> = []
+    pub loaded: bool = false
+    pub loaded_ns: u64 = 0
+    /// Which open (session) it was last loaded in.
+    pub session: u64 = 0
+    pub loading: bool = false
+}
+
+/// A preview as drawn: what Lua gave, plus its markdown, parsed once.
+pub struct Shown {
+    pub p: flick.core.Preview
+    pub blocks: Vec<flick.core.Block> = []
+}
+
+pub struct Launcher {
+    pub config: Option<flick.core.Config> = .None
+    pub visible: bool = false
+    /// Bumped on every open, so replies for an earlier session are dropped.
+    pub session: u64 = 0
+    pub picker: Option<flick.core.PickerSpec> = .None
+    /// Every picker's loaded sources, kept while hidden so opening shows them at once.
+    pub data: Map<str, Vec<SourceData>> = Map.new()
+    pub dynamic: flick.core.QueryResult = flick.core.QueryResult {}
+    pub query_seq: u64 = 0
+    pub edit: flick.core.Edit = flick.core.Edit {}
+    pub rows: Vec<RowRef> = []
+    pub total: u64 = 0
+    pub selected: u64 = 0
+    pub matcher: flick.core.Matcher
+    pub preview_visible: bool = true
+    pub previews: Map<flick.core.ItemRef, Option<Shown>> = Map.new()
+    /// `flick open <picker> <arg>`, handed to Lua as `ctx.arg`.
+    pub arg: Option<str> = .None
+    pub header: Option<flick.core.Header> = .None
+    /// The pane's content when the picker has no list: one preview, no item.
+    pub pane: Option<Shown> = .None
+    /// Bumped when a preview arrives or goes, so its layout is made again.
+    pub pane_rev: u64 = 0
+    /// Compose: Enter was sent and Lua hasn't answered yet.
+    pub submitting: bool = false
+    pub error: Option<str> = .None
+    pub pending_open: Option<flick.core.OpenRequest> = .None
+    /// How far the list and the pane are scrolled, in points.
+    pub list_y: f32 = 0.0
+    pub pane_y: f32 = 0.0
+    /// Changes the next layout makes to those, once it knows the heights.
+    pub reveal: Reveal = .None
+    pub pane_to_end: bool = false
+    /// The caret moved: scroll the compose box to it.
+    pub reveal_caret: bool = false
+    pub compose_y: f32 = 0.0
+    /// What the last layout measured, for paging.
+    pub pane_page: f32 = 0.0
+    pub list_page: f32 = 0.0
+    pub effects: Vec<Effect> = []
+}
+
+/// Nearest scrolls as little as possible.
+@derive(Copy, Eq, Show)
+pub enum Reveal { None, Nearest, Center }
+
+pub fn Launcher.new() -> Launcher { Launcher { matcher: flick.core.Matcher.new() } }
+
+priv fn Launcher.ask(mut l: Launcher, move r: flick.lua.Request) { l.effects.push(.Lua(move r)) }
+priv fn Launcher.log(mut l: Launcher, msg: str) { l.effects.push(.Log(msg.clone())) }
+
+pub fn Launcher.theme(l: Launcher) -> flick.core.Theme {
+    if l.picker is .Some(p) { return p.theme.clone() }
+    if l.config is .Some(c) { return c.theme.clone() }
+    flick.core.Theme {}
+}
+
+pub fn Launcher.is_showing(l: Launcher, name: str) -> bool {
+    if l.picker is .Some(p) { l.visible && p.name == name } else { false }
+}
+
+/// There's nothing to draw a list for only when a picker without one is open.
+pub fn Launcher.has_list(l: Launcher) -> bool { if l.picker is .Some(p) { p.has_list() } else { true } }
+pub fn Launcher.compose(l: Launcher) -> bool { if l.picker is .Some(p) { p.compose() } else { false } }
+
+// ---- commands ----
+
+/// The one-line answer the command line prints.
+pub fn Launcher.command(mut l: Launcher, cmd: flick.core.Command, now: u64) -> str {
+    match cmd {
+        .Open { picker, query } => l.open(picker, query, now)
+        .Toggle { picker } => {
+            if !l.is_showing(picker) { return l.open(picker, .None, now) }
+            l.hide()
+            "ok"
+        }
+        .Hide => { l.hide(); "ok" }
+        .Reload => { l.reload(); "ok" }
+        .Quit => { l.effects.push(.Quit); "ok" }
+        .List => {
+            let names: Vec<str> = []
+            if l.config is .Some(c) { for p in c.pickers { names.push(p.name.clone()) } }
+            std.text.join(names, " ")
+        }
+    }
+}
+
+pub fn Launcher.reload(mut l: Launcher) { l.ask(.Load) }
+
+/// `flick open <picker> [arg]`. A filter picker types `arg` into the box. A compose picker starts
+/// empty and gets `arg` as `ctx.arg`; while it has a draft, opening it again does nothing.
+pub fn Launcher.open(mut l: Launcher, name: str, arg: Option<str>, now: u64) -> str {
+    let .Some(spec) = l.find(name) else {
+        if l.config is .None {
+            l.pending_open = .Some(flick.core.OpenRequest { picker: name.clone(), query: arg.clone() })
+            return "ok (config still loading)"
+        }
+        return "err no picker named \"$name\""
+    }
+    if spec.compose() && l.is_showing(name) && !l.edit.text.is_empty() {
+        l.log("$name: draft in progress, ignoring open")
+        return "ok"
+    }
+    let text = if spec.compose() { "" } else { arg.clone() ?? "" }
+    l.show(move spec, flick.core.Edit.new(move text), arg.clone(), now)
+    "ok"
+}
+
+priv fn Launcher.find(l: Launcher, name: str) -> Option<flick.core.PickerSpec> {
+    let .Some(c) = l.config else { return .None }
+    let .Some(i) = c.find(name) else { return .None }
+    .Some(c.pickers[i].clone())
+}
+
+/// Run the current picker again (config reload, `ctx:refresh()`), keeping the text, cursor and arg.
+priv fn Launcher.reopen(mut l: Launcher, now: u64) {
+    let .Some(old) = l.picker else { return }
+    let .Some(spec) = l.find(old.name) else { l.hide(); return }
+    l.show(move spec, l.edit.clone(), l.arg.clone(), now)
+}
+
+priv fn Launcher.show(mut l: Launcher, move spec: flick.core.PickerSpec, move edit: flick.core.Edit, move arg: Option<str>, now: u64) {
+    // Same picker, same arg: keep the header and pane until the new ones arrive, so a refresh
+    // doesn't flash.
+    if !(l.is_showing(spec.name) && l.arg == arg) { l.header = .None; l.pane = .None }
+    l.session += 1
+    l.preview_visible = spec.preview.visible
+    let list = spec.has_list()
+    let has_header = spec.has_header
+    let n = spec.sources.len()
+    if list {
+        let sources = l.data.remove(spec.name) ?? []
+        sources.truncate(n)
+        while sources.len() < n { sources.push(SourceData {}) }
+        l.data.insert(spec.name.clone(), move sources)
+    }
+    l.picker = .Some(move spec)
+    l.edit = move edit
+    l.arg = move arg
+    l.selected = 0
+    l.list_y = 0.0
+    l.dynamic = flick.core.QueryResult {}
+    l.rows.clear()
+    l.total = 0
+    l.error = .None
+    l.submitting = false
+    l.reveal_caret = true
+    l.visible = true
+    if list {
+        l.ensure_sources(now)
+        l.refilter()
+        l.run_query()
+    } else {
+        l.request_pane()
+    }
+    if has_header { l.request_header() } else { l.header = .None }
+    l.effects.push(.Show)
+}
+
+pub fn Launcher.hide(mut l: Launcher) {
+    if !l.visible { return }
+    l.visible = false
+    // Drops queries still running, even before another picker opens.
+    l.query_seq += 1
+    l.edit = flick.core.Edit {}
+    l.selected = 0
+    l.arg = .None
+    l.header = .None
+    l.pane = .None
+    l.submitting = false
+    l.error = .None
+    l.effects.push(.Hide)
+}
+
+// ---- sources ----
+
+/// Which sources are live for this query, and the text to match with. A source with a prefix only
+/// joins in when the query starts with it, and then it's the only thing searched.
+pub fn Launcher.active_sources(l: Launcher) -> (Vec<u64>, str) {
+    let .Some(spec) = l.picker else { return ([], "") }
+    let q = l.edit.text
+    let (prefixed, plain): (Vec<u64>, Vec<u64>) = ([], [])
+    let rest = ""
+    for i in 0..spec.sources.len() {
+        match spec.sources[i].prefix {
+            .Some(p) => if !p.is_empty() && q.starts_with(p) { prefixed.push(i); rest = std.text.trim_start(q[p.len()..q.len()]) }
+            .None => plain.push(i)
+        }
+    }
+    if prefixed.is_empty() { (move plain, q.clone()) } else { (move prefixed, move rest) }
+}
+
+/// Load the sources the query can see, if they're stale. A prefixed source (say, history behind
+/// "h:") waits until its prefix is typed, so opening the picker never waits on it.
+priv fn Launcher.ensure_sources(mut l: Launcher, now: u64) {
+    let .Some(spec) = l.picker else { return }
+    let name = spec.name.clone()
+    let refresh: Vec<flick.core.Refresh> = [s.refresh for s in spec.sources]
+    let (active, _) = l.active_sources()
+    let .Some(sources) = l.data.remove(name) else { return }
+    for i in active {
+        if sources[i].loading { continue }
+        let stale = !sources[i].loaded || match refresh[i] {
+            .OnOpen => sources[i].session != l.session
+            .Never => false
+            .Every { secs } => (now - sources[i].loaded_ns).to_f64() / 1e9 >= secs
+        }
+        if stale {
+            sources[i].loading = true
+            l.effects.push(.Lua(.Source { picker: name.clone(), source: i, session: l.session }))
+        }
+    }
+    l.data.insert(move name, move sources)
+}
+
+priv fn Launcher.on_source(mut l: Launcher, picker: str, source: u64, session: u64, move result: Result<Vec<flick.core.Item>, str>, now: u64) {
+    let .Some(sources) = l.data.remove(picker) else { return }
+    if source < sources.len() {
+        sources[source].loading = false
+        match move result {
+            .Ok(items) => {
+                sources[source].items = move items
+                sources[source].loaded = true
+                sources[source].loaded_ns = now
+                sources[source].session = session
+            }
+            .Err(e) => {
+                l.log("$picker: source $source failed: $e")
+                if l.picker is .Some(p) && p.name == picker && source < p.sources.len() { l.error = .Some("source \"${p.sources[source].name}\": $e") }
+            }
+        }
+    }
+    l.data.insert(picker.clone(), move sources)
+    if l.is_showing(picker) { l.refilter_keep_selection() }
+}
+
+priv fn Launcher.run_query(mut l: Launcher) {
+    let .Some(spec) = l.picker else { return }
+    if !spec.has_list() || !spec.has_query_fn { return }
+    let name = spec.name.clone()
+    l.query_seq += 1
+    l.ask(.Query { picker: move name, query: l.edit.text.clone(), session: l.session, seq: l.query_seq })
+}
+
+pub fn Launcher.item(l: Launcher, r: RowRef) -> Option<view flick.core.Item> {
+    match r {
+        .Dynamic { index } => l.dynamic.items.get_view(index.to_u64())
+        .Source { source, index } => {
+            let .Some(p) = l.picker else { return .None }
+            let .Some(sources) = l.data.get_view(p.name) else { return .None }
+            if source.to_u64() >= sources.len() { return .None }
+            sources[source.to_u64()].items.get_view(index.to_u64())
+        }
+    }
+}
+
+pub fn Launcher.selected_ref(l: Launcher) -> Option<flick.core.ItemRef> {
+    if !l.has_list() || l.selected >= l.rows.len() { return .None }
+    if l.item(l.rows[l.selected]) is .Some(i) { .Some(i.ref) } else { .None }
+}
+
+/// Is any source of the open picker still loading?
+pub fn Launcher.loading(l: Launcher) -> bool {
+    let .Some(p) = l.picker else { return false }
+    let .Some(sources) = l.data.get_view(p.name) else { return false }
+    for s in sources { if s.loading { return true } }
+    false
+}
+
+priv struct Scored { score: i64, source: u32, index: u32 }
+
+priv fn Launcher.refilter(mut l: Launcher) {
+    let .Some(spec) = l.picker else { return }
+    let on_top = spec.query_rows_on_top || l.dynamic.exclusive
+    let (active, q) = l.active_sources()
+    l.matcher.set_query(q)
+    let scored: Vec<Scored> = []
+    let total: u64 = 0
+    if !l.dynamic.exclusive && l.data.get_view(spec.name) is .Some(sources) {
+        for si in active {
+            total += sources[si].items.len()
+            for ii in 0..sources[si].items.len() {
+                if l.matcher.score(sources[si].items[ii]) is .Some(score) {
+                    scored.push(Scored { score, source: si.to_u32(), index: ii.to_u32() })
+                }
+            }
+        }
+    }
+    // Equal scores keep the sources' order.
+    if !l.matcher.is_empty() {
+        scored.sort_unstable_by { a, b =>
+            if a.score != b.score { if a.score > b.score { .Less } else { .Greater } }
+            else if a.source != b.source { if a.source < b.source { .Less } else { .Greater } }
+            else if a.index < b.index { .Less } else { .Greater }
+        }
+    }
+    l.rows.clear()
+    let dynamic = l.dynamic.items.len().to_u32()
+    if on_top { for i in 0..dynamic { l.rows.push(.Dynamic { index: i }) } }
+    for s in scored { l.rows.push(.Source { source: s.source, index: s.index }) }
+    if !on_top { for i in 0..dynamic { l.rows.push(.Dynamic { index: i }) } }
+    l.total = total + dynamic.to_u64()
+    l.selected = 0
+    l.list_y = 0.0
+    l.reveal = .None
+    l.request_preview()
+}
+
+priv fn Launcher.refilter_keep_selection(mut l: Launcher) {
+    let keep: Option<RowRef> = l.rows.get_cloned(l.selected)
+    let at_top = l.selected == 0
+    l.refilter()
+    // Nobody moved yet: stay on the best match, not on whatever was first before.
+    if at_top { return }
+    if keep is .Some(k) {
+        for i in 0..l.rows.len() {
+            if l.rows[i] == k { l.selected = i; l.reveal = .Center; l.request_preview(); return }
+        }
+    }
+}
+
+// ---- previews and the header ----
+
+/// The selected row's preview. A new row starts at the top of the pane.
+priv fn Launcher.request_preview(mut l: Launcher) {
+    let .Some(spec) = l.picker else { return }
+    if !spec.has_preview || !l.preview_visible { return }
+    let name = spec.name.clone()
+    l.pane_y = 0.0
+    let .Some(r) = l.selected_ref() else { return }
+    if l.previews.contains(r) { return }
+    l.ask(.Preview { picker: move name, item: .Some(r), arg: l.arg.clone(), session: l.session })
+}
+
+/// A picker with no list: one preview for the whole pane, on open and on refresh only.
+priv fn Launcher.request_pane(mut l: Launcher) {
+    let .Some(spec) = l.picker else { return }
+    if !spec.has_preview || !l.preview_visible { return }
+    let name = spec.name.clone()
+    l.ask(.Preview { picker: move name, item: .None, arg: l.arg.clone(), session: l.session })
+}
+
+priv fn Launcher.request_header(mut l: Launcher) {
+    let .Some(spec) = l.picker else { return }
+    let name = spec.name.clone()
+    l.ask(.Header { picker: move name, arg: l.arg.clone(), session: l.session })
+}
+
+priv fn shown_of(move result: Result<Option<flick.core.Preview>, str>) -> Option<Shown> {
+    match move result {
+        .Ok(.None) => .None
+        .Ok(.Some(p)) => {
+            let blocks: Vec<flick.core.Block> = if p.markdown is .Some(m) { flick.core.parse_markdown(m) } else { [] }
+            .Some(Shown { p: move p, blocks: move blocks })
+        }
+        .Err(e) => .Some(Shown { p: flick.core.Preview { title: .Some("preview error"), text: .Some(e), mono: true } })
+    }
+}
+
+/// What the pane shows now.
+pub fn Launcher.shown(l: Launcher) -> Option<view Shown> {
+    if !l.has_list() { return if l.pane is .Some(p) { .Some(p) } else { .None } }
+    let .Some(r) = l.selected_ref() else { return .None }
+    let .Some(hit) = l.previews.get_view(r) else { return .None }
+    if hit is .Some(s) { .Some(s) } else { .None }
+}
+
+priv fn Launcher.on_preview(mut l: Launcher, item: Option<flick.core.ItemRef>, session: u64, move result: Result<Option<flick.core.Preview>, str>) {
+    l.pane_rev += 1
+    if item is .Some(r) { l.previews.insert(r, shown_of(move result)); return }
+    if l.session != session { return }
+    let new = shown_of(move result)
+    let same = if l.pane is .Some(a) && new is .Some(b) {
+        a.p.markdown == b.p.markdown && a.p.text == b.p.text && a.p.title == b.p.title
+    } else { l.pane is .None && new is .None }
+    l.pane = move new
+    // New content opens at its end, as a conversation does.
+    if !same { l.pane_to_end = true }
+}
+
+// ---- replies ----
+
+pub fn Launcher.reply(mut l: Launcher, move r: flick.lua.Reply, now: u64) {
+    match move r {
+        .Load { result } => l.on_load(move result, now)
+        .Source { picker, source, session, result } => l.on_source(picker, source, session, move result, now)
+        .Query { session, seq, result, .. } => {
+            if l.session != session || l.query_seq != seq || !l.visible { return }
+            match move result {
+                .Ok(r) => l.dynamic = move r
+                .Err(e) => l.error = .Some("query: $e")
+            }
+            l.refilter()
+        }
+        .Preview { item, session, result, .. } => l.on_preview(item, session, move result)
+        .Header { session, result, .. } => {
+            if l.session != session { return }
+            match move result { .Ok(h) => l.header = move h, .Err(e) => l.error = .Some("header: $e") }
+        }
+        .Action { picker, session, result } => l.on_action(picker, session, move result, now)
+    }
+}
+
+priv fn Launcher.on_load(mut l: Launcher, move result: Result<flick.core.Config, str>, now: u64) {
+    match move result {
+        .Ok(c) => {
+            l.log("config loaded: ${c.pickers.len()} picker(s), ${c.hotkeys.len()} hotkey(s)")
+            l.config = .Some(move c)
+            l.data = Map.new()
+            l.previews = Map.new()
+            l.pane_rev += 1
+            l.error = .None
+            l.effects.push(.Hotkeys)
+            if l.pending_open is .Some(o) {
+                let (picker, query) = (o.picker.clone(), o.query.clone())
+                l.pending_open = .None
+                let r = l.open(picker, query, now)
+                if r.starts_with("err ") { l.log(r) }
+            } else if l.visible {
+                l.reopen(now)
+            }
+        }
+        .Err(e) => {
+            l.log("config error: $e")
+            l.error = .Some("config error: $e")
+        }
+    }
+}
+
+priv fn Launcher.on_action(mut l: Launcher, picker: str, session: u64, move result: Result<flick.core.Outcome, str>, now: u64) {
+    if l.session != session || !l.visible { return }
+    l.submitting = false
+    match move result {
+        .Err(e) => { l.log("action error: $e"); l.error = .Some(move e) }
+        .Ok(out) => {
+            if out.open is .Some(o) {
+                let r = l.open(o.picker, o.query, now)
+                if r.starts_with("err ") { l.error = .Some(r[4..r.len()].clone()) }
+                return
+            }
+            if out.set_query is .Some(q) { l.set_query(q, now) }
+            if out.refresh {
+                let _ = l.data.remove(picker)
+                l.previews = Map.new()
+                l.pane_rev += 1
+                l.reopen(now)
+            }
+            if !out.keep_open { l.hide() }
+        }
+    }
+}
+
+// ---- keys ----
+
+priv fn Launcher.set_query(mut l: Launcher, q: str, now: u64) {
+    l.edit.set(q.clone())
+    l.edited(now)
+}
+
+/// The text changed. Without a list (compose mode) typing never reaches Lua.
+priv fn Launcher.edited(mut l: Launcher, now: u64) {
+    l.error = .None
+    l.reveal_caret = true
+    if !l.has_list() || l.picker is .None { return }
+    l.ensure_sources(now)
+    l.refilter()
+    l.run_query()
+}
+
+pub fn Launcher.insert(mut l: Launcher, s: str, now: u64) {
+    l.edit.insert(s)
+    l.edited(now)
+}
+
+pub fn Launcher.paste(mut l: Launcher, s: str, now: u64) {
+    if l.picker is .None || s.is_empty() { return }
+    l.insert(flick.core.paste_text(s, l.compose()), now)
+}
+
+/// One key press. `key` is a normalized name ("ctrl-n", "enter"); `text` is what it types.
+pub fn Launcher.key(mut l: Launcher, key: str, text: str, now: u64) {
+    let .Some(spec) = l.picker else { return }
+    let compose = spec.compose()
+    // Before actions: shift-enter isn't enter, and would be dropped.
+    if compose && key == spec.input.newline { l.insert("\n", now); return }
+    if flick.core.find_key(spec.keys, key) is .Some(b) { l.builtin(b, now); return }
+    if key == "enter" || spec.has_action(key) {
+        if compose && key == "enter" {
+            // An empty Enter neither submits nor closes, and one submit runs at a time.
+            if l.edit.text.trim().is_empty() || l.submitting { return }
+            l.submitting = true
+        }
+        l.run_action(key)
+        return
+    }
+    // In a compose box the arrows move the cursor; in a filter box the list keys win.
+    if compose && l.edit_key(key, true, now) { return }
+    if l.config is .Some(c) && flick.core.find_key(c.keys, key) is .Some(b) { l.builtin(b, now); return }
+    if !compose && l.edit_key(key, false, now) { return }
+    if !text.is_empty() { l.insert(text, now) }
+}
+
+priv fn Launcher.edit_key(mut l: Launcher, key: str, compose: bool, now: u64) -> bool {
+    if key == "cmd-v" || key == "ctrl-v" || key == "shift-insert" { l.effects.push(.Paste); return true }
+    let before = l.edit.text.clone()
+    if !l.edit.key(key, compose) { return false }
+    if l.edit.text == before { l.reveal_caret = true } else { l.edited(now) }
+    true
+}
+
+priv fn Launcher.run_action(mut l: Launcher, key: str) {
+    let .Some(spec) = l.picker else { return }
+    let name = spec.name.clone()
+    l.ask(.Action { picker: move name, key: key.clone(), item: l.selected_ref(), query: l.edit.text.clone(), arg: l.arg.clone(), session: l.session })
+}
+
+pub fn Launcher.select(mut l: Launcher, to: u64) {
+    if l.rows.is_empty() { return }
+    l.selected = std.num.min(to, l.rows.len() - 1)
+    l.reveal = .Nearest
+    l.request_preview()
+}
+
+/// One `preview_down` moves the pane by one body line.
+pub fn pane_line(t: flick.core.Theme) -> f32 { t.font_size * 1.618 }
+
+pub fn Launcher.builtin(mut l: Launcher, b: flick.core.Builtin, now: u64) {
+    let n = l.rows.len()
+    let (wrap, rows, line) = if l.picker is .Some(p) {
+        (p.wrap, (l.list_page / p.theme.row_height).to_u64(), pane_line(p.theme))
+    } else { (true, 8u64, 20.0f32) }
+    let page = if rows > 1 { rows - 1 } else { 1 }
+    let pane_page = std.num.max(l.pane_page - line, line)
+    match b {
+        .Down => if n > 0 { l.select(if wrap { (l.selected + 1) % n } else { l.selected + 1 }) }
+        .Up => if n > 0 { l.select(if l.selected > 0 { l.selected - 1 } else if wrap { n - 1 } else { 0 }) }
+        .PageDown => l.select(l.selected + page)
+        .PageUp => l.select(if l.selected > page { l.selected - page } else { 0 })
+        .First => l.select(0)
+        .Last => if n > 0 { l.select(n - 1) }
+        .Close => l.hide()
+        .TogglePreview => {
+            l.preview_visible = !l.preview_visible
+            if l.has_list() { l.request_preview() } else if l.pane is .None { l.request_pane() }
+        }
+        .ClearQuery => l.set_query("", now)
+        .Reload => l.reload()
+        // The next layout keeps these within the content.
+        .PreviewDown => l.pane_y += line
+        .PreviewUp => l.pane_y -= line
+        .PreviewPageDown => l.pane_y += pane_page
+        .PreviewPageUp => l.pane_y -= pane_page
+        .PreviewTop => l.pane_y = 0.0
+        .PreviewBottom => l.pane_to_end = true
+        .Noop => ()
+    }
+}

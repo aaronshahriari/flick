@@ -2,5 +2,15 @@ Package {
     name: "flick"
     version: "0.3.0"
     entry: "flick.main"
-    deps: [Dep { name: "flick.core" }, Dep { name: "flick.sys", caps: [.Fs, .Env, .Process, .Clock, .Stdio, .Random, .Scheduler], allow_ffi: true }]
+    caps: [.Fs, .Env, .Process, .Clock, .Stdio, .Random, .Scheduler, .Net]
+    // Only to hand `ui`'s text measuring to the layout; this package has no C.
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "flick.core" }
+        Dep { name: "flick.sys", caps: [.Fs, .Env, .Process, .Clock, .Stdio, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "flick.lua", caps: [.Fs, .Env, .Process, .Clock, .Stdio, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "ui", allow_ffi: true }
+        Dep { name: "ui.tokens" }
+        Dep { name: "image", source: .Blood }
+    ]
 }
